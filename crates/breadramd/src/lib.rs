@@ -4,4 +4,5 @@
 //! binary and by integration tests without duplicating the event loop.
 
 pub mod bread;
+pub mod breadbug;
 pub mod daemon;

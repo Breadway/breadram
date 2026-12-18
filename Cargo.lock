@@ -87,11 +87,14 @@ dependencies = [
 
 [[package]]
 name = "bread-utils"
-version = "0.8.0"
-source = "git+https://git.breadway.dev/Breadway/bread-ecosystem?tag=v0.8.0#4f4432a360275fdd0acfe1a93c7ee39ec59f1472"
+version = "0.8.2"
+source = "git+https://git.breadway.dev/Breadway/bread-ecosystem?tag=v0.8.2#bdde47a55d1bb279fbdd99fd2b7e34fd49dffd73"
 dependencies = [
  "bread-shared",
+ "crossbeam-queue",
  "dirs 5.0.1",
+ "libc",
+ "log",
  "serde",
  "serde_json",
 ]
@@ -206,6 +209,21 @@ version = "0.1.0"
 dependencies = [
  "breadram-core",
 ]
+
+[[package]]
+name = "crossbeam-queue"
+version = "0.3.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03e8bd762f7479489c70ed6c768ddca99d7296857de437a68dcb2a94365b3fae"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-utils"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "dirs"

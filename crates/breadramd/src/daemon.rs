@@ -708,6 +708,7 @@ fn spawn_monitor(state: Arc<SharedState>, interval: Duration) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
+            crate::breadbug::tick();
             let current = state.config_version.load(Ordering::Relaxed);
             let config = state.config.read().await.clone();
             if state.config_version.load(Ordering::Relaxed) != current {
