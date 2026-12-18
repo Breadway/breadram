@@ -1,0 +1,81 @@
+name: release build
+
+# GitHub-hosted build half of the release track (INFRA-327):
+# builds the locked binaries on ubuntu-latest and publishes a
+# GitHub Release. The bakery publish (copy to dl.breadway.dev,
+# signed index) stays on the Forgejo workflow during the dual-run;
+# it owns the signing key and the published directory.
+on:
+  push:
+    tags: ["v*", "!v*-rc.*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Label for the workflow artifacts (no tag is created)"
+        required: true
+        default: "manual"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: build in the shared CI container
+        env:
+          BREAD_ECOSYSTEM_URL: https://github.com/Breadway/bread-ecosystem.git
+        run: |
+          set -euo pipefail
+          if [ ! -f ci/build.sh ]; then
+            echo "::error::ci/build.sh is missing; bakery release builds must go through the shared CI wrapper"
+            exit 1
+          fi
+          bash ci/build.sh cargo build --release --locked -p breadramd -p breadram-cli --target-dir target
+
+      - name: test
+        run: bash ci/build.sh cargo test --release --locked --workspace
+
+      - name: stage artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "target/release/breadramd" "dist/breadramd-x86_64"
+          strip "dist/breadramd-x86_64"
+          sha256sum "dist/breadramd-x86_64" | awk '{print $1}' > "dist/breadramd-x86_64.sha256"
+          cp "target/release/breadram" "dist/breadram-x86_64"
+          strip "dist/breadram-x86_64"
+          sha256sum "dist/breadram-x86_64" | awk '{print $1}' > "dist/breadram-x86_64.sha256"
+          cp "packaging/breadram.service" dist/
+          cp "packaging/breadram.toml.example" dist/
+          cp "LICENSE" dist/
+          cp "bakery.toml" dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: breadram-binaries
+          path: dist/
+
+
+  github-release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: breadram-binaries
+          path: dist
+
+      - name: publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "breadram ${GITHUB_REF_NAME}" --generate-notes 2>/dev/null || true
+          gh release upload "${GITHUB_REF_NAME}" dist/* --clobber
