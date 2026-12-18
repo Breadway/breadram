@@ -99,10 +99,12 @@ What is not there yet, named rather than implied:
   target machine is still pending; the recorded evidence above is the current
   basis and says so.
 - The llama.cpp adapter implements the documented router unload API as a
-  confirmed operation, but daemon policy cannot automatically unload a loaded
-  model unless complete request tracking is declared, because loaded
-  residency does not prove idleness. Single-model immediate manual sleep is
-  not documented. The transport speaks loopback `http` only: `https` is
+  confirmed operation and a slot-polling idle proxy: automatic unload requires
+  fresh `GET /slots?model=<id>` readings with no processing slot for the idle
+  window, and missing readings stay unknown. The proxy cannot see a request
+  that begins and ends between polls, and `/slots` is not on the documented
+  native-sleep exemption list. Single-model immediate manual sleep is not
+  documented. The transport speaks loopback `http` only: `https` is
   refused with a reason rather than sent in the clear.
 
 Read `docs/ADAPTER-CONTRACT.md` before touching an adapter, `docs/CLI.md` before

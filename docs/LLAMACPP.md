@@ -2,20 +2,34 @@
 
 This build observes configured servers. Its low-level adapter implements the
 documented `POST /models/unload` API with exact model-id/status confirmation,
-but **daemon-driven unload of a loaded router model is currently unavailable**.
-Loaded residency reports unknown activity, and neither the adapter nor the
-daemon supplies a complete idle signal for this provider. Policy and executor
-both require confirmed idleness; enabling automation never bypasses them.
-Loading is left to the router's own demand-driven behaviour or to an explicit
-`POST /models/load`, both verified below against a real server.
+and its activity signal is slot polling for loaded router models. Daemon policy
+unloads a loaded router model only after `GET /slots?model=<id>` reports no
+processing slot for every loaded model continuously for the policy idle window,
+and no gateway lease is active. Loading is left to the router's own
+demand-driven behaviour or to an explicit `POST /models/load`, both verified
+below against a real server.
+
+The slot signal is a polling proxy, not a provider request-completion stream.
+A request that starts and ends between two polls is not observed, and `/slots`
+is not on the documented idle-timer exemption list, so polling it may reset the
+native sleep timer on builds that implement one. The adapter reports those
+limits in diagnostics and never claims a missing slot reading is idle.
 
 ## Observation surface
 
-Discovery sends only `GET /health`, `GET /models`, and `GET /props`. These are on
-the upstream README's idle-timer exemption list: they do not reset the native
-sleep timer or reload a sleeping model on builds implementing that contract.
-`/v1/models` and `/slots` are deliberately not probed because neither is listed
-as exempt. Older builds have not been verified to implement that guarantee.
+Discovery sends `GET /health`, `GET /models`, and `GET /props`. These are on the
+upstream README's idle-timer exemption list: they do not reset the native sleep
+timer or reload a sleeping model on builds implementing that contract.
+`/v1/models` is deliberately not probed because it is not listed as exempt.
+Once a router listing reports a loaded model, discovery also sends
+`GET /slots?model=<url-encoded model id>` for that model so activity can be
+measured. The router route requires the `model` query parameter: on build
+8642541 `GET /slots` without it answers 400 `model name is missing from the
+request`, and `GET /slots?model=<unknown>` answers 400 `model '<id>' not found`.
+The slot answer is an array of slots with boolean `is_processing`; on the
+installed build 12110 it is `[{"id":0,"n_ctx":2048,"speculative":false,
+"is_processing":false}]`. The 8642541 library exposes the same
+`is_processing` field.
 
 A parseable `/models` response supplies router IDs and statuses. If that surface
 returns 404, 405, or 501, a properties response with a nonempty `model_path` and
@@ -23,26 +37,30 @@ an explicit `is_sleeping` supplies single-model inventory. Each refresh replaces
 the previous observation. Failed, unauthorized, malformed, missing, or props-only
 answers cannot make old router inventory current. Mode is re-evaluated per pass.
 
-Loaded residency is not measured activity: it reports unknown. Loading and
-downloading report active. Missing or unrecognized statuses report unknown, not
-unloaded or failed. A complete current list containing only unloaded or sleeping
+Loaded residency alone is not activity: a loaded router model without a fresh
+slot reading reports unknown. Loading and downloading report active. A
+processing slot reports active and records the adapter's monotonic last-activity
+timestamp. All loaded router models with fresh slot readings showing zero
+processing start the idle clock at the first such poll; any later processing
+poll, missing or failed slot reading, unknown status, failed load, or gateway
+activity resets it. A complete current list containing only unloaded or sleeping
 models reports idle; an explicit single-model sleep state also reports idle.
-Failed load and failed observation never prove idle.
+Failed load and failed observation never prove idle. Every adapter poll is a
+timestamped observation; there is no background sampling between monitor ticks.
 
 ## Administration
 
 The router documents `POST /models/load` and `POST /models/unload`. When
 automation is enabled, the low-level adapter can construct the documented
-unload operation for one loaded router model. This is not sufficient for daemon
-execution: loaded models remain activity-unknown and fail the idle gate.
-If an operation is exercised directly in adapter conformance tests, its effect
-is confirmed by the structured predicate: the exact
-model id must carry the `unloaded` status in the same `/models` entry, so a
-sibling model with a shared substring cannot cross-confirm it. The old
-body-substring confirmation is not used for this. Loading is left to the router's
-own demand-driven behaviour or to an explicit load call. An unloaded status is
-a logical state, not a measurement of physical memory reclaimed, and request
-tracking remains the condition for treating a resident model as idle.
+unload operation for one loaded router model, and daemon policy and the
+executor require confirmed idleness before sending it. If an operation is
+exercised directly in adapter conformance tests, its effect is confirmed by
+the structured predicate: the exact model id must carry the `unloaded` status
+in the same `/models` entry, so a sibling model with a shared substring cannot
+cross-confirm it. The old body-substring confirmation is not used for this.
+Loading is left to the router's own demand-driven behaviour or to an explicit
+load call. An unloaded status is a logical state, not a measurement of physical
+memory reclaimed.
 
 Single-model deployments document automatic `--sleep-idle-seconds`, not an
 immediate manual sleep API. This adapter observes native sleep without changing
@@ -67,12 +85,12 @@ scope = "unit:llama.service"
 ```
 
 Generic permitted Linux controls remain available without a provider. Registry
-diagnostics state whether router administration is available: unloaded only
-at the protocol level when automation enables the UnloadModel capability.
-Runtime diagnostics explicitly state the missing activity gate. The automatic
-loaded-model relief path must remain unavailable until trustworthy request
-tracking is implemented; gateway in-flight leases alone only prove activity,
-not complete idleness between requests. Generic controls remain available.
+diagnostics describe the slot-polling idle proxy when automation enables the
+UnloadModel capability. Runtime diagnostics report when slot polling is
+unavailable (for example a router without `/slots`), when a processing slot is
+active, and the proxy's limits when it proves idle; the limitation text is
+present only while the signal is missing or limited, not as a permanent claim
+that automatic unload is unavailable. Generic controls remain available.
 
 ## Verified against a real server
 
@@ -84,7 +102,9 @@ below is almost entirely shared device memory rather than host RSS.
 
 - Probes: `GET /health` answers `{"status":"ok"}`; `GET /models` lists the
   router id with a nested `status.value` field; `GET /props` reports the router
-  role. All three are the adapter's exact probe set.
+  role. Loaded router models additionally get `GET /slots?model=<id>` for slot
+  activity; route presence was checked on build 8642541 (`/slots` requires the
+  `model` query parameter) and the slot array shape on build 12110.
 - Inference: `POST /v1/chat/completions` completes against the model (a
   reasoning model: substantive output arrives on the reasoning channel). Status
   becomes `loaded`.
