@@ -67,6 +67,8 @@ pub const PROPS_PATH: &str = "/props";
 pub const SLOTS_PATH: &str = "/slots";
 /// The router's documented unload endpoint, driven only when automation is on.
 pub const UNLOAD_PATH: &str = "/models/unload";
+/// How long unload confirmation polls `/models` for the asynchronous child exit.
+pub const UNLOAD_CONFIRM_WAIT_MS: u64 = 2_000;
 /// Not used by discovery: this path is not documented as idle-timer exempt.
 pub const V1_MODELS_PATH: &str = "/v1/models";
 /// The model the server itself reports, used for diagnostics.
@@ -161,6 +163,9 @@ struct Observation {
     observed_at_ms: Option<u64>,
     /// When the server was first seen holding nothing, in monotonic ms.
     idle_since_ms: Option<u64>,
+    /// Idle start retained across the first and follow-up probe phases of one
+    /// poll cycle, so the idle window is not reset between them.
+    pending_idle_since_ms: Option<u64>,
     /// Fresh slot readings by loaded model id.
     slots: BTreeMap<String, SlotReading>,
     /// When the adapter last observed activity, in monotonic ms.
@@ -181,6 +186,7 @@ impl Observation {
             last_error: None,
             observed_at_ms: None,
             idle_since_ms: None,
+            pending_idle_since_ms: None,
             slots: BTreeMap::new(),
             last_activity_ms: None,
             external_active: false,
@@ -304,6 +310,153 @@ impl LlamaCppAdapter {
         )
     }
 
+    /// Apply fresh slot readings to the current model-list observation.
+    fn apply_slot_results(
+        &self,
+        state: &mut Observation,
+        mut slot_results: BTreeMap<String, Result<Response, String>>,
+        suppress_missing_notes: bool,
+        notes: &mut Vec<String>,
+    ) {
+        state.slots.clear();
+        if !state.router {
+            return;
+        }
+        let loaded_model_ids: Vec<String> = state
+            .models
+            .iter()
+            .filter(|model| model.status == ModelStatus::Loaded)
+            .map(|model| model.id.clone())
+            .collect();
+        for model_id in loaded_model_ids {
+            match slot_results.remove(&model_id) {
+                Some(Ok(response)) => {
+                    if classify(&response).is_usable() {
+                        match parse_slots(&response.body) {
+                            Ok(reading) => {
+                                state.slots.insert(model_id, reading);
+                            }
+                            Err(reason) => {
+                                notes.push(format!(
+                                    "provider {}: the router slot list for {} could not be read: {reason}; loaded model idleness is unknown and automatic unload remains unavailable",
+                                    self.name, model_id
+                                ));
+                            }
+                        }
+                    } else if matches!(response.status, 404 | 405 | 501) {
+                        notes.push(format!(
+                            "provider {}: the router exposes no slot activity endpoint ({} for {} answered {}); only loaded residency is visible, so idleness is unknown and automatic unload remains unavailable without a complete request activity signal",
+                            self.name,
+                            SLOTS_PATH,
+                            model_id,
+                            response.status
+                        ));
+                    } else {
+                        notes.push(format!(
+                            "provider {}: the router slot activity endpoint for {} answered {}; loaded model idleness is unknown and automatic unload remains unavailable",
+                            self.name, model_id, response.status
+                        ));
+                    }
+                }
+                Some(Err(reason)) => {
+                    notes.push(format!(
+                        "provider {}: the router slot activity probe for {} failed: {reason}; loaded model idleness is unknown and automatic unload remains unavailable",
+                        self.name, model_id
+                    ));
+                }
+                None => {
+                    if !suppress_missing_notes {
+                        notes.push(format!(
+                            "provider {}: loaded router model {} has no current slot activity reading; automatic unload remains unavailable until {} succeeds with no processing slot",
+                            self.name,
+                            model_id,
+                            self.slots_url(&model_id)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Finish one observation: track activity time, update the idle clock, and
+    /// report slot-proxy state.
+    fn finalize_observation(
+        &self,
+        state: &mut Observation,
+        at_ms: u64,
+        previous_idle: Option<u64>,
+        notes: &mut Vec<String>,
+    ) {
+        let slot_state = state.slot_state();
+        if matches!(slot_state, SlotState::Processing { .. })
+            || state.models.iter().any(|model| {
+                matches!(
+                    model.status,
+                    ModelStatus::Loading | ModelStatus::Downloading
+                )
+            })
+        {
+            state.last_activity_ms =
+                Some(state.last_activity_ms.map_or(at_ms, |prev| prev.max(at_ms)));
+        }
+        // A failed or unknown status, a processing or missing slot reading, a
+        // single-model loaded server with no slot signal, a gateway lease, or a
+        // failed read all hold attention: none may be read as retirement.
+        let holds_attention = !state.fresh
+            || state.last_error.is_some()
+            || state.external_active
+            || state.models.iter().any(|model| {
+                matches!(
+                    model.status,
+                    ModelStatus::Loading
+                        | ModelStatus::Downloading
+                        | ModelStatus::Failed
+                        | ModelStatus::Unknown
+                )
+            })
+            || matches!(
+                slot_state,
+                SlotState::Processing { .. } | SlotState::Missing
+            )
+            || (!state.router
+                && state
+                    .models
+                    .iter()
+                    .any(|model| model.status == ModelStatus::Loaded));
+        if holds_attention {
+            state.idle_since_ms = None;
+        } else {
+            state.idle_since_ms = Some(previous_idle.unwrap_or(at_ms).min(at_ms));
+        }
+
+        if state.router {
+            match slot_state {
+                SlotState::Processing { processing, slots } => {
+                    notes.push(format!(
+                        "provider {}: router slot polling reports {} processing of {} slot(s) across loaded models; activity is active",
+                        self.name, processing, slots
+                    ));
+                }
+                SlotState::Idle { slots } => {
+                    let last_activity = state
+                        .last_activity_ms
+                        .map_or_else(|| "none observed".to_string(), |ms| format!("{ms} ms"));
+                    notes.push(format!(
+                        "provider {}: router slot polling reports no processing slot across {} slot(s) of loaded models (last observed activity: {}); this is a polling proxy, so a request starting and ending between polls is not observed and /slots is not on the documented native-sleep exemption list",
+                        self.name, slots, last_activity
+                    ));
+                }
+                SlotState::NotLoaded | SlotState::Missing => {}
+            }
+        }
+        if let Some(reason) = &state.last_error {
+            notes.push(format!(
+                "provider {} observation failed: {reason}",
+                self.name
+            ));
+        }
+    }
+
     fn owns_scope(&self, workload: &Workload) -> bool {
         workload.id.scope == self.scope
     }
@@ -349,22 +502,32 @@ impl WorkloadAdapter for LlamaCppAdapter {
         if !self.capabilities.observes(AdapterCapability::Discovery) {
             return Vec::new();
         }
-        let mut requests = vec![
+        // Per-model slot probes are deliberately not issued here: a stale
+        // loaded entry from the previous cycle must never cause a slot request
+        // before this cycle's fresh model listing says the model is loaded.
+        vec![
             ProbeRequest::get(format!("{}{HEALTH_PATH}", self.endpoint)),
             ProbeRequest::get(format!("{}{MODELS_PATH}", self.endpoint)),
             ProbeRequest::get(format!("{}{PROPS_PATH}", self.endpoint)),
-        ];
-        if self.capabilities.observes(AdapterCapability::Activity) {
-            let state = self.state();
-            if state.router {
-                for model in &state.models {
-                    if model.status == ModelStatus::Loaded {
-                        requests.push(ProbeRequest::get(self.slots_url(&model.id)));
-                    }
-                }
-            }
+        ]
+    }
+
+    fn follow_up_probes(&self) -> Vec<ProbeRequest> {
+        if !self.capabilities.observes(AdapterCapability::Discovery)
+            || !self.capabilities.observes(AdapterCapability::Activity)
+        {
+            return Vec::new();
         }
-        requests
+        let state = self.state();
+        if !state.fresh || !state.router {
+            return Vec::new();
+        }
+        state
+            .models
+            .iter()
+            .filter(|model| model.status == ModelStatus::Loaded)
+            .map(|model| ProbeRequest::get(self.slots_url(&model.id)))
+            .collect()
     }
 
     fn observe(&self, outcomes: &[ProbeOutcome], at_ms: u64) -> Vec<String> {
@@ -382,6 +545,17 @@ impl WorkloadAdapter for LlamaCppAdapter {
         let previous_idle = state.idle_since_ms;
         let previous_last_activity = state.last_activity_ms;
         let previous_external_active = state.external_active;
+        let mut previous_loaded_ids: Vec<String> = if state.fresh && state.router {
+            state
+                .models
+                .iter()
+                .filter(|model| model.status == ModelStatus::Loaded)
+                .map(|model| model.id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        previous_loaded_ids.sort();
         let expected_slots: Vec<(String, String)> = if state.router {
             state
                 .models
@@ -393,6 +567,7 @@ impl WorkloadAdapter for LlamaCppAdapter {
             Vec::new()
         };
         let mut slot_results: BTreeMap<String, Result<Response, String>> = BTreeMap::new();
+        let mut had_slot_outcomes = false;
 
         for outcome in outcomes {
             let Some(path) = outcome.request.url.strip_prefix(self.endpoint.as_str()) else {
@@ -402,6 +577,7 @@ impl WorkloadAdapter for LlamaCppAdapter {
                 .iter()
                 .find(|(_, url)| url == &outcome.request.url)
             {
+                had_slot_outcomes = true;
                 match &outcome.result {
                     Ok(response) => {
                         slot_results.insert(model_id.clone(), Ok(response.clone()));
@@ -524,131 +700,128 @@ impl WorkloadAdapter for LlamaCppAdapter {
             }
         }
 
-        if state.router {
-            let loaded_model_ids: Vec<String> = state
+        state.fresh = read_anything;
+        let mut current_loaded_ids: Vec<String> = if state.fresh && state.router {
+            state
                 .models
                 .iter()
                 .filter(|model| model.status == ModelStatus::Loaded)
                 .map(|model| model.id.clone())
-                .collect();
-            for model_id in loaded_model_ids {
-                match slot_results.remove(&model_id) {
-                    Some(Ok(response)) => {
-                        if classify(&response).is_usable() {
-                            match parse_slots(&response.body) {
-                                Ok(reading) => {
-                                    state.slots.insert(model_id, reading);
-                                }
-                                Err(reason) => {
-                                    notes.push(format!(
-                                        "provider {}: the router slot list for {} could not be read: {reason}; loaded model idleness is unknown and automatic unload remains unavailable",
-                                        self.name, model_id
-                                    ));
-                                }
-                            }
-                        } else if matches!(response.status, 404 | 405 | 501) {
-                            notes.push(format!(
-                                "provider {}: the router exposes no slot activity endpoint ({} for {} answered {}); only loaded residency is visible, so idleness is unknown and automatic unload remains unavailable without a complete request activity signal",
-                                self.name,
-                                SLOTS_PATH,
-                                model_id,
-                                response.status
-                            ));
-                        } else {
-                            notes.push(format!(
-                                "provider {}: the router slot activity endpoint for {} answered {}; loaded model idleness is unknown and automatic unload remains unavailable",
-                                self.name, model_id, response.status
-                            ));
-                        }
-                    }
-                    Some(Err(reason)) => {
-                        notes.push(format!(
-                            "provider {}: the router slot activity probe for {} failed: {reason}; loaded model idleness is unknown and automatic unload remains unavailable",
-                            self.name, model_id
-                        ));
-                    }
-                    None => {
-                        notes.push(format!(
-                            "provider {}: loaded router model {} has no current slot activity reading; automatic unload remains unavailable until {} succeeds with no processing slot",
-                            self.name,
-                            model_id,
-                            self.slots_url(&model_id)
-                        ));
-                    }
-                }
-            }
-        }
-
-        state.fresh = read_anything;
-        let slot_state = state.slot_state();
-        if matches!(slot_state, SlotState::Processing { .. })
-            || state.models.iter().any(|model| {
-                matches!(
-                    model.status,
-                    ModelStatus::Loading | ModelStatus::Downloading
-                )
-            })
-        {
-            state.last_activity_ms =
-                Some(state.last_activity_ms.map_or(at_ms, |prev| prev.max(at_ms)));
-        }
-        // A failed or unknown status, a processing or missing slot reading, a
-        // single-model loaded server with no slot signal, a gateway lease, or a
-        // failed read all hold attention: none may be read as retirement.
-        let holds_attention = !state.fresh
-            || state.last_error.is_some()
-            || state.external_active
-            || state.models.iter().any(|model| {
-                matches!(
-                    model.status,
-                    ModelStatus::Loading
-                        | ModelStatus::Downloading
-                        | ModelStatus::Failed
-                        | ModelStatus::Unknown
-                )
-            })
-            || matches!(
-                slot_state,
-                SlotState::Processing { .. } | SlotState::Missing
-            )
-            || (!state.router
-                && state
-                    .models
-                    .iter()
-                    .any(|model| model.status == ModelStatus::Loaded));
-        if holds_attention {
+                .collect()
+        } else {
+            Vec::new()
+        };
+        current_loaded_ids.sort();
+        // A model newly loaded by a request or external load starts a new idle
+        // window; a prior unloaded or different loaded set must not carry it.
+        let previous_idle = if previous_loaded_ids == current_loaded_ids {
+            previous_idle
+        } else {
+            None
+        };
+        let awaiting_follow_up = state.router
+            && state.fresh
+            && !had_slot_outcomes
+            && self.capabilities.observes(AdapterCapability::Activity)
+            && !current_loaded_ids.is_empty();
+        if awaiting_follow_up {
+            // Slot probes are a second phase after this fresh listing. Keep
+            // the prior idle clock pending for that phase, but never expose
+            // loaded residency as idle in between.
+            state.pending_idle_since_ms = previous_idle;
             state.idle_since_ms = None;
         } else {
-            state.idle_since_ms = Some(previous_idle.unwrap_or(at_ms).min(at_ms));
-        }
-
-        if state.router {
-            match slot_state {
-                SlotState::Processing { processing, slots } => {
-                    notes.push(format!(
-                        "provider {}: router slot polling reports {} processing of {} slot(s) across loaded models; activity is active",
-                        self.name, processing, slots
-                    ));
-                }
-                SlotState::Idle { slots } => {
-                    let last_activity = state
-                        .last_activity_ms
-                        .map_or_else(|| "none observed".to_string(), |ms| format!("{ms} ms"));
-                    notes.push(format!(
-                        "provider {}: router slot polling reports no processing slot across {} slot(s) of loaded models (last observed activity: {}); this is a polling proxy, so a request starting and ending between polls is not observed and /slots is not on the documented native-sleep exemption list",
-                        self.name, slots, last_activity
-                    ));
-                }
-                SlotState::NotLoaded | SlotState::Missing => {}
-            }
-        }
-        if let Some(reason) = &state.last_error {
-            notes.push(format!(
-                "provider {} observation failed: {reason}",
-                self.name
-            ));
+            self.apply_slot_results(&mut state, slot_results, false, &mut notes);
+            self.finalize_observation(&mut state, at_ms, previous_idle, &mut notes);
         }
         notes
+    }
+
+    fn observe_follow_up(&self, outcomes: &[ProbeOutcome], at_ms: u64) -> Vec<String> {
+        if !self.capabilities.observes(AdapterCapability::Discovery)
+            || !self.capabilities.observes(AdapterCapability::Activity)
+        {
+            return Vec::new();
+        }
+        let mut notes = Vec::new();
+        let mut state = self.state();
+        if !state.fresh || !state.router {
+            return notes;
+        }
+        let previous_idle = state.pending_idle_since_ms.take();
+        let expected_slots: Vec<(String, String)> = state
+            .models
+            .iter()
+            .filter(|model| model.status == ModelStatus::Loaded)
+            .map(|model| (model.id.clone(), self.slots_url(&model.id)))
+            .collect();
+        let mut slot_results: BTreeMap<String, Result<Response, String>> = BTreeMap::new();
+        for outcome in outcomes {
+            let Some(path) = outcome.request.url.strip_prefix(self.endpoint.as_str()) else {
+                continue;
+            };
+            let Some((model_id, _)) = expected_slots
+                .iter()
+                .find(|(_, url)| url == &outcome.request.url)
+            else {
+                continue;
+            };
+            match &outcome.result {
+                Ok(response) => {
+                    slot_results.insert(model_id.clone(), Ok(response.clone()));
+                }
+                Err(error) => {
+                    let reason = error.to_string();
+                    notes.push(format!(
+                        "provider {} could not reach slot activity for {} at {path}: {reason}",
+                        self.name, model_id
+                    ));
+                    slot_results.insert(model_id.clone(), Err(reason));
+                }
+            }
+        }
+        self.apply_slot_results(&mut state, slot_results, false, &mut notes);
+        self.finalize_observation(&mut state, at_ms, previous_idle, &mut notes);
+        notes
+    }
+
+    fn note_operation_applied(
+        &self,
+        action: ActionKind,
+        workload: &Workload,
+        operation: &AdapterOperation,
+    ) {
+        if action != ActionKind::UnloadIdleModel || !self.owns_scope(workload) {
+            return;
+        }
+        if operation.request.url != format!("{}{UNLOAD_PATH}", self.endpoint) {
+            return;
+        }
+        let Some(body) = operation.request.body.as_deref() else {
+            return;
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) else {
+            return;
+        };
+        let Some(model_id) = parsed.get("model").and_then(|value| value.as_str()) else {
+            return;
+        };
+        let mut state = self.state();
+        let mut marked = false;
+        for model in &mut state.models {
+            if model.id == model_id {
+                model.status = ModelStatus::Unloaded;
+                marked = true;
+            }
+        }
+        state.slots.remove(model_id);
+        if marked {
+            // A successful unload is not idle evidence for another unload
+            // decision: the next fresh listing must show the model loaded
+            // again before slot polling or release can resume.
+            state.idle_since_ms = None;
+            state.pending_idle_since_ms = None;
+        }
     }
 
     fn inventory(&self) -> Vec<ManagedResource> {
@@ -778,7 +951,8 @@ impl WorkloadAdapter for LlamaCppAdapter {
                 ProbeRequest::get(format!("{}{MODELS_PATH}", self.endpoint)),
                 target.id.clone(),
                 ModelStatus::Unloaded.as_str(),
-            ),
+            )
+            .with_wait_ms(UNLOAD_CONFIRM_WAIT_MS),
         })
     }
 }
@@ -958,6 +1132,11 @@ fn encode_query_component(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapter::{
+        refresh_adapters, AdapterExecutor, AdapterRegistry, CircuitConfig, NoSleep,
+        OperationTransport, Transport, TransportError,
+    };
+    use crate::coordinator::{ActionRequest, Confirmation, Executor};
     use crate::inventory::{ControlLevel, MemoryAccounting, WorkloadId};
 
     fn workload(scope: &str) -> Workload {
@@ -1048,6 +1227,290 @@ mod tests {
                 (PROPS_PATH, ok(r#"{"is_sleeping":false}"#)),
             ],
         );
+    }
+
+    /// A fixed monotonic clock for refresh cycles and confirmation.
+    struct FixedNow(u64);
+
+    impl crate::telemetry::fs::Clock for FixedNow {
+        fn monotonic_ms(&self) -> u64 {
+            self.0
+        }
+    }
+
+    /// A stub router whose `/slots` endpoint autoloads an unloaded model, the
+    /// way the live router did when it was probed from stale loaded state.
+    struct FakeRouterState {
+        model_id: String,
+        status: String,
+        stale_loaded_reads: usize,
+        slots_calls: usize,
+        resurrected: usize,
+        calls: Vec<String>,
+    }
+
+    struct FakeRouter {
+        state: std::sync::Mutex<FakeRouterState>,
+    }
+
+    impl FakeRouter {
+        fn new(model_id: &str, status: &str) -> Self {
+            Self {
+                state: std::sync::Mutex::new(FakeRouterState {
+                    model_id: model_id.to_string(),
+                    status: status.to_string(),
+                    stale_loaded_reads: 0,
+                    slots_calls: 0,
+                    resurrected: 0,
+                    calls: Vec::new(),
+                }),
+            }
+        }
+
+        fn set_status(&self, status: &str) {
+            self.state.lock().expect("not poisoned").status = status.to_string();
+        }
+
+        fn status(&self) -> String {
+            self.state.lock().expect("not poisoned").status.clone()
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.state.lock().expect("not poisoned").calls.clone()
+        }
+
+        fn slots_calls(&self) -> usize {
+            self.state.lock().expect("not poisoned").slots_calls
+        }
+
+        fn resurrected(&self) -> usize {
+            self.state.lock().expect("not poisoned").resurrected
+        }
+    }
+
+    impl Transport for FakeRouter {
+        fn send(
+            &self,
+            request: &ProbeRequest,
+            _timeout_ms: u64,
+        ) -> Result<Response, TransportError> {
+            let mut state = self.state.lock().expect("not poisoned");
+            state.calls.push(request.url.clone());
+            let Some(path) = request.url.strip_prefix(ENDPOINT) else {
+                return Err(TransportError::Failure(
+                    "request outside fake endpoint".to_string(),
+                ));
+            };
+            match path {
+                HEALTH_PATH => Ok(Response::new(200, r#"{"status":"ok"}"#)),
+                MODELS_PATH => {
+                    let status = if state.stale_loaded_reads > 0 {
+                        state.stale_loaded_reads -= 1;
+                        "loaded".to_string()
+                    } else {
+                        state.status.clone()
+                    };
+                    Ok(Response::new(
+                        200,
+                        format!(
+                            r#"{{"data":[{{"id":"{}","status":{{"value":"{}"}}}}]}}"#,
+                            state.model_id, status
+                        ),
+                    ))
+                }
+                PROPS_PATH => Ok(Response::new(200, r#"{"is_sleeping":false}"#)),
+                other if other.starts_with(SLOTS_PATH) => {
+                    state.slots_calls += 1;
+                    if state.status != "loaded" {
+                        state.status = "loaded".to_string();
+                        state.resurrected += 1;
+                    }
+                    Ok(Response::new(
+                        200,
+                        r#"[{"id":0,"n_ctx":2048,"speculative":false,"is_processing":false}]"#,
+                    ))
+                }
+                _ => Ok(Response::new(404, "{}")),
+            }
+        }
+    }
+
+    impl OperationTransport for FakeRouter {
+        fn send_operation(
+            &self,
+            request: &OperationRequest,
+            _timeout_ms: u64,
+        ) -> Result<Response, TransportError> {
+            let mut state = self.state.lock().expect("not poisoned");
+            state
+                .calls
+                .push(format!("{} {}", request.method.as_str(), request.url));
+            if request.url != format!("{ENDPOINT}{UNLOAD_PATH}") {
+                return Ok(Response::new(404, r#"{"success":false}"#));
+            }
+            let model = request
+                .body
+                .as_deref()
+                .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+                .and_then(|value| {
+                    value
+                        .get("model")
+                        .and_then(|model| model.as_str())
+                        .map(str::to_string)
+                });
+            if model.as_deref() != Some(state.model_id.as_str()) {
+                return Ok(Response::new(404, r#"{"success":false}"#));
+            }
+            state.status = "unloaded".to_string();
+            // The real router answers before the child exits, so one immediate
+            // `/models` read still sees loaded.
+            state.stale_loaded_reads = 1;
+            Ok(Response::new(200, r#"{"success":true}"#))
+        }
+    }
+
+    fn registered_llama() -> AdapterRegistry {
+        let mut registry = AdapterRegistry::new();
+        registry.register(Box::new(
+            LlamaCppAdapter::new("llama", ENDPOINT, SCOPE).with_capabilities(
+                AdapterCapabilities::configured(&[
+                    AdapterCapability::Discovery,
+                    AdapterCapability::Inventory,
+                    AdapterCapability::Activity,
+                    AdapterCapability::UnloadModel,
+                ]),
+            ),
+        ));
+        registry
+    }
+
+    #[test]
+    fn fresh_listing_is_read_before_slot_probes_and_gates_stale_loaded_state() {
+        let router = FakeRouter::new("m1", "loaded");
+        let registry = registered_llama();
+        refresh_adapters(
+            &registry,
+            &router,
+            &NoSleep,
+            &FixedNow(1_000),
+            CircuitConfig::default(),
+        );
+        let calls = router.calls();
+        let models_at = calls
+            .iter()
+            .position(|call| call.ends_with(MODELS_PATH))
+            .expect("the listing was read");
+        let slots_at = calls
+            .iter()
+            .position(|call| call.contains(SLOTS_PATH))
+            .expect("the loaded model got a slot probe");
+        assert!(
+            models_at < slots_at,
+            "listing must come before slots: {calls:?}"
+        );
+        assert_eq!(router.slots_calls(), 1);
+
+        // The router now reports unloaded while the adapter still remembers a
+        // loaded model from the previous cycle. The fresh listing must gate
+        // the slot probe, so nothing resurrects the model.
+        router.set_status("unloaded");
+        refresh_adapters(
+            &registry,
+            &router,
+            &NoSleep,
+            &FixedNow(2_000),
+            CircuitConfig::default(),
+        );
+        assert_eq!(router.status(), "unloaded");
+        assert_eq!(router.slots_calls(), 1);
+        assert_eq!(router.resurrected(), 0);
+        let after = router.calls()[calls.len()..].to_vec();
+        assert!(after.iter().any(|call| call.ends_with(MODELS_PATH)));
+        assert!(
+            after.iter().all(|call| !call.contains(SLOTS_PATH)),
+            "{after:?}"
+        );
+    }
+
+    #[test]
+    fn autoload_stub_confirms_unload_via_models_and_never_slot_probes_after_unload() {
+        let router = FakeRouter::new("ram19-tiny", "loaded");
+        let registry = registered_llama();
+        let workload = workload(SCOPE);
+        refresh_adapters(
+            &registry,
+            &router,
+            &NoSleep,
+            &FixedNow(1_000),
+            CircuitConfig::default(),
+        );
+        refresh_adapters(
+            &registry,
+            &router,
+            &NoSleep,
+            &FixedNow(31_000),
+            CircuitConfig::default(),
+        );
+        assert!(registry.owners(&workload)[0]
+            .activity(&workload)
+            .is_confirmed_idle(31_000, 30_000));
+        let slots_before = router.slots_calls();
+
+        let request = ActionRequest::new(
+            workload.id.clone(),
+            ActionKind::UnloadIdleModel,
+            "test unload",
+            60_000,
+        );
+        let executor = AdapterExecutor::new(
+            &registry,
+            std::slice::from_ref(&workload),
+            &router,
+            &router,
+            &NoSleep,
+            &FixedNow(31_000),
+        );
+        executor.apply(&request).expect("router accepts the unload");
+        assert_eq!(
+            registry.owners(&workload)[0].operation(ActionKind::UnloadIdleModel, &workload),
+            None,
+            "the successful unload is marked locally unloaded"
+        );
+        assert_eq!(
+            executor.confirm(&request),
+            Confirmation::Confirmed,
+            "confirmation polls /models until the asynchronous unload is visible"
+        );
+        assert_eq!(router.status(), "unloaded");
+
+        for at in [32_000, 33_000, 34_000] {
+            refresh_adapters(
+                &registry,
+                &router,
+                &NoSleep,
+                &FixedNow(at),
+                CircuitConfig::default(),
+            );
+            assert_eq!(router.status(), "unloaded");
+        }
+        assert_eq!(
+            router.slots_calls(),
+            slots_before,
+            "no slot probe runs for a locally unloaded model on later ticks"
+        );
+        assert_eq!(router.resurrected(), 0);
+
+        // A real request or external load shows the model loaded again, so the
+        // slot signal resumes on the next fresh poll cycle.
+        router.set_status("loaded");
+        refresh_adapters(
+            &registry,
+            &router,
+            &NoSleep,
+            &FixedNow(35_000),
+            CircuitConfig::default(),
+        );
+        assert_eq!(router.slots_calls(), slots_before + 1);
     }
 
     #[test]
@@ -1167,15 +1630,74 @@ mod tests {
     }
 
     #[test]
-    fn loaded_router_models_add_a_slot_probe_with_an_encoded_model_query() {
+    fn loaded_router_models_add_a_slot_probe_only_in_follow_up_with_an_encoded_query() {
         let adapter = adapter();
         loaded_router_without_slots(&adapter, 1_000, "model/a b");
-        let urls: Vec<String> = adapter
+        let base_urls: Vec<String> = adapter
             .discover()
             .into_iter()
             .map(|request| request.url)
             .collect();
-        assert!(urls.contains(&format!("{ENDPOINT}{SLOTS_PATH}?model=model%2Fa%20b")));
+        assert_eq!(
+            base_urls,
+            vec![
+                format!("{ENDPOINT}{HEALTH_PATH}"),
+                format!("{ENDPOINT}{MODELS_PATH}"),
+                format!("{ENDPOINT}{PROPS_PATH}"),
+            ],
+            "slot probes must wait for a fresh model listing"
+        );
+        let follow_up: Vec<String> = adapter
+            .follow_up_probes()
+            .into_iter()
+            .map(|request| request.url)
+            .collect();
+        assert_eq!(
+            follow_up,
+            vec![format!("{ENDPOINT}{SLOTS_PATH}?model=model%2Fa%20b")]
+        );
+    }
+
+    #[test]
+    fn fresh_listing_gates_follow_up_probes_to_loaded_models() {
+        let adapter = adapter();
+        loaded_router_without_slots(&adapter, 1_000, "stale-loaded");
+        assert_eq!(adapter.follow_up_probes().len(), 1);
+
+        for (body, expected) in [
+            (r#"{"data":[{"id":"m1","status":{"value":"unloaded"}}]}"#, 0),
+            (r#"{"data":[{"id":"m1","status":{"value":"loading"}}]}"#, 0),
+            (
+                r#"{"data":[{"id":"m1","status":{"value":"unloading"}}]}"#,
+                0,
+            ),
+            (r#"{"data":[]}"#, 0),
+            (r#"{"data":[{"id":"m1","status":{"value":"loaded"}}]}"#, 1),
+        ] {
+            observe_all(
+                &adapter,
+                2_000,
+                vec![
+                    (HEALTH_PATH, ok(r#"{"status":"ok"}"#)),
+                    (MODELS_PATH, ok(body)),
+                    (PROPS_PATH, ok(r#"{"is_sleeping":false}"#)),
+                ],
+            );
+            let probes: Vec<String> = adapter
+                .follow_up_probes()
+                .into_iter()
+                .map(|request| request.url)
+                .collect();
+            assert_eq!(probes.len(), expected, "{body}");
+            if expected == 1 {
+                assert_eq!(probes, vec![format!("{ENDPOINT}{SLOTS_PATH}?model=m1")]);
+            } else {
+                assert!(
+                    adapter.follow_up_probes().is_empty(),
+                    "not-loaded entries are never slot-probed: {body}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1259,7 +1781,7 @@ mod tests {
     #[test]
     fn missing_or_failed_slot_signal_is_unknown_and_keeps_the_limitation_visible() {
         let adapter = adapter();
-        let notes = observe_all(
+        let _ = observe_all(
             &adapter,
             1_000,
             vec![
@@ -1270,6 +1792,11 @@ mod tests {
                 ),
             ],
         );
+        assert_eq!(
+            adapter.activity(&workload(SCOPE)),
+            ActivityEvidence::Unknown
+        );
+        let notes = adapter.observe_follow_up(&[], 1_500);
         assert_eq!(
             adapter.activity(&workload(SCOPE)),
             ActivityEvidence::Unknown

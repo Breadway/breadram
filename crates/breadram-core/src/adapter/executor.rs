@@ -28,6 +28,8 @@
 //!    provider's own surface or not at all, so [`Executor::undo`] is unsupported
 //!    here rather than a guess, and it says so.
 
+use std::sync::Mutex;
+
 use crate::config::ActionKind;
 use crate::coordinator::{
     AppliedChange, Confirmation, Executor, ExecutorError, MemoryObservation, Precondition,
@@ -49,6 +51,19 @@ use crate::config::HookSpec;
 
 /// How long a provider operation is given before it is abandoned.
 pub const DEFAULT_OPERATION_TIMEOUT_MS: u64 = 5_000;
+
+/// How long one confirmation read waits between attempts when a provider
+/// operation settles asynchronously.
+const CONFIRMATION_POLL_INTERVAL_MS: u64 = 100;
+
+/// The operation most recently applied, kept so confirmation can read the
+/// provider back even when applying changed the adapter's local state.
+#[derive(Clone)]
+struct AppliedOperation {
+    target: WorkloadId,
+    kind: ActionKind,
+    operation: AdapterOperation,
+}
 
 /// How much of a provider's error body is kept in a reason.
 ///
@@ -96,6 +111,9 @@ pub struct AdapterExecutor<'a> {
     clock: &'a (dyn Clock + Sync),
     circuit: CircuitConfig,
     operation_timeout_ms: u64,
+    /// The last operation applied through this executor, for confirmation
+    /// after an asynchronous provider transition.
+    last_applied: Mutex<Option<AppliedOperation>>,
     /// Runs hook programs. `None` outside the daemon, which refuses hook
     /// operations rather than running them with no runner.
     hooks: Option<&'a dyn HookRunner>,
@@ -126,6 +144,7 @@ impl<'a> AdapterExecutor<'a> {
             clock,
             circuit: CircuitConfig::default(),
             operation_timeout_ms: DEFAULT_OPERATION_TIMEOUT_MS,
+            last_applied: Mutex::new(None),
             hooks: None,
             sockets: None,
         }
@@ -638,13 +657,29 @@ impl Executor for AdapterExecutor<'_> {
             .operations
             .send_operation(&operation.request, self.operation_timeout_ms)
         {
-            Ok(response) if (200..300).contains(&response.status) => Ok(AppliedChange {
-                // A provider setting is not a daemon-owned value: there is no
-                // original to remember, and the provider itself owns restoring
-                // it, so nothing is claimed as reversible here.
-                values: Vec::new(),
-                note: Some(operation_note(request, &operation)),
-            }),
+            Ok(response) if (200..300).contains(&response.status) => {
+                if let Some(workload) = self.workload(&request.target) {
+                    for adapter in self.registry.owners(workload) {
+                        adapter.note_operation_applied(request.kind, workload, &operation);
+                    }
+                    let applied = AppliedOperation {
+                        target: request.target.clone(),
+                        kind: request.kind,
+                        operation: operation.clone(),
+                    };
+                    *self
+                        .last_applied
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(applied);
+                }
+                Ok(AppliedChange {
+                    // A provider setting is not a daemon-owned value: there is no
+                    // original to remember, and the provider itself owns restoring
+                    // it, so nothing is claimed as reversible here.
+                    values: Vec::new(),
+                    note: Some(operation_note(request, &operation)),
+                })
+            }
             Ok(response) => Err(ExecutorError::Denied(format!(
                 "provider answered {} to the {} request: {}",
                 response.status,
@@ -662,11 +697,25 @@ impl Executor for AdapterExecutor<'_> {
         let operation = match self.resolve(request) {
             Ok(operation) => operation,
             Err(refusal) => {
-                return Confirmation::NotYet {
-                    reason: format!(
-                        "the operation could not be reconstructed to confirm it: {}",
-                        refusal.reason()
-                    ),
+                let cached = self
+                    .last_applied
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                match cached {
+                    Some(applied)
+                        if applied.target == request.target && applied.kind == request.kind =>
+                    {
+                        applied.operation
+                    }
+                    _ => {
+                        return Confirmation::NotYet {
+                            reason: format!(
+                                "the operation could not be reconstructed to confirm it: {}",
+                                refusal.reason()
+                            ),
+                        };
+                    }
                 }
             }
         };
@@ -683,20 +732,54 @@ impl Executor for AdapterExecutor<'_> {
         if is_breadsearch_url(&operation.confirmation.request.url) {
             return self.confirm_socket(request, &operation);
         }
-        let result = probe.probe(&operation.confirmation.request);
-        // The answer is recorded before it is judged, so the next reading of the
-        // target is the one the provider just gave, whatever it said.
-        self.record(&operation.confirmation.request, result.clone());
-        match result {
-            Ok(response) if operation.confirmation.confirms(&response.body) => {
-                Confirmation::Confirmed
+        let wait_ms = operation.confirmation.wait_ms;
+        let max_attempts = if wait_ms == 0 {
+            1
+        } else {
+            wait_ms
+                .div_ceil(CONFIRMATION_POLL_INTERVAL_MS)
+                .saturating_add(1)
+        };
+        let deadline = self.clock.monotonic_ms().saturating_add(wait_ms);
+        let mut last_reason = None;
+        for attempt in 0..max_attempts {
+            let result = probe.probe(&operation.confirmation.request);
+            // The answer is recorded before it is judged, so the next reading
+            // of the target is the one the provider just gave, whatever it
+            // said.
+            self.record(&operation.confirmation.request, result.clone());
+            match result {
+                Ok(response) if operation.confirmation.confirms(&response.body) => {
+                    let mut last = self
+                        .last_applied
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if last.as_ref().is_some_and(|applied| {
+                        applied.target == request.target && applied.kind == request.kind
+                    }) {
+                        *last = None;
+                    }
+                    return Confirmation::Confirmed;
+                }
+                Ok(response) => {
+                    last_reason = Some(unconfirmed(&operation.confirmation, &response.body));
+                    if attempt + 1 >= max_attempts || self.clock.monotonic_ms() >= deadline {
+                        break;
+                    }
+                    let remaining = deadline.saturating_sub(self.clock.monotonic_ms());
+                    self.sleeper
+                        .sleep_ms(CONFIRMATION_POLL_INTERVAL_MS.min(remaining.max(1)));
+                }
+                Err(error) => {
+                    return Confirmation::NotYet {
+                        reason: format!("the effect could not be read back: {error}"),
+                    };
+                }
             }
-            Ok(response) => Confirmation::NotYet {
-                reason: unconfirmed(&operation.confirmation, &response.body),
-            },
-            Err(error) => Confirmation::NotYet {
-                reason: format!("the effect could not be read back: {error}"),
-            },
+        }
+        Confirmation::NotYet {
+            reason: last_reason
+                .unwrap_or_else(|| "the provider response did not confirm the effect".to_string()),
         }
     }
 
