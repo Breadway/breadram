@@ -40,6 +40,8 @@ jobs:
 
       - name: build
         run: cd src && bash ci/build.sh cargo build --release -p breadramd -p breadram-cli --target-dir target
+      - name: test
+        run: cd src && bash ci/build.sh cargo test --release --workspace
 
       - name: stage artifacts
         run: |
