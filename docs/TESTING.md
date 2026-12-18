@@ -8,7 +8,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo build --workspace
 cargo test --workspace
 cargo test -p breadramd --test ipc --test command_surface
-cargo test -p breadram-core --test policy_replay --test action_coordinator --test provider_execution
+cargo test -p breadram-core --test policy_replay --test action_coordinator --test provider_execution --test provider_matrix
 cargo test -p breadram-core --test pressure_harness --test hardware_gate -- --nocapture
 ```
 

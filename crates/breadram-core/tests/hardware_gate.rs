@@ -11,6 +11,14 @@ mod support;
 fn real_hardware_availability_is_reported_not_assumed() {
     let llama = support::have("llama-server");
     let vllm = support::have("vllm");
+    let ollama = support::have("ollama");
+    if ollama {
+        eprintln!(
+            "hardware: ollama is present, so the Ollama suite can run when a model is configured"
+        );
+    } else {
+        eprintln!("skipped: Ollama hardware suite (no ollama on PATH)");
+    }
     if llama {
         eprintln!("hardware: llama-server is present, so the llama.cpp suite can run when a model is configured");
     } else {
