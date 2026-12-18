@@ -47,17 +47,31 @@ alphanumeric, underscore, or hyphen bytes). A duplicate, empty, or oversized
 id, an unsupported version, an unknown mode or kind, or a command that
 produces nothing within five seconds is a failure.
 
+## Commands emitted (`bread.command.help.*`)
+
+Breadram also emits one command into breadhelp's namespace, through the
+bread client's unsourced cross-app command path (never as a `ram` event).
+Breadhelp replies in its own namespace (`bread.help.unload.done` /
+`.failed`); breadram does not subscribe to or wait on that reply.
+
+| Command | Data | When |
+|---------|------|------|
+| `bread.command.help.unload` | `{}` or `{ "pss_bytes": <u64> }` (breadhelp and its web content descendants, when readable) | The host is pressured or critical, the help window has been hidden and resident for at least five minutes per `$XDG_RUNTIME_DIR/breadhelp-window.json`, that pid is still a live breadhelp process, and no unload has been emitted yet for that hide. Emitted at most once per hide. A visible window is never asked about, and breadhelp itself ignores the request for a visible window. The unload only quits the hidden resident process; the next open cold-starts, so nothing is lost. |
+
 ## Not implemented
 
-- No command verb other than `status`, `mode`, and `action`. In particular,
-  no verb runs a program or names a target by executable path.
-- Action commands are validated and answered here, but execution goes
-  through the planner and only happens in automatic mode. The event bus does
-  not carry out memory actions directly.
+- No ram command verb other than `status`, `mode`, and `action` is honored.
+  In particular, no honored verb runs a program or names a target by
+  executable path.
+- Honored `action` commands are validated and answered here, but execution
+  goes through the planner and only happens in automatic mode. The one
+  exception is the emitted help unload above: it is a request to breadhelp
+  about its own hidden window, not a memory action the bus carries out.
 - No payload carries capabilities, permissions, prompt text, environment
   variables, or credentials.
-- No event reports individual model unloads or cgroup changes. The bus
-  reports pressure, mode, and command outcomes only.
+- No `bread.ram.*` event reports individual model unloads or cgroup
+  changes. The bus reports pressure, mode, and command outcomes only; the
+  help unload outcome is reported by breadhelp in its own namespace.
 
 ## Fail-safe behavior
 
