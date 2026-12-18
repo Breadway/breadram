@@ -9,7 +9,9 @@
 //!
 //! 1. **Idempotent.** An action's id is derived from its target and kind, so a
 //!    repeated request carries the same id. If that id already has a confirmed
-//!    effect, the duplicate is skipped. A failure does not block a retry.
+//!    effect, the duplicate is skipped. A provider unload whose effect is
+//!    positively observed absent may retry through every normal safety guard;
+//!    generic controls remain deduplicated. A failure does not block a retry.
 //! 2. **Revalidated immediately before running.** The target generation is
 //!    re-checked against the current inventory and the executor is asked whether
 //!    it still supports the action, after planning and right before execution.
@@ -378,7 +380,10 @@ impl Coordinator {
             }};
         }
 
-        if self.journal.has_confirmed(id) {
+        let reloaded_provider = self.journal.has_confirmed(id)
+            && request.kind == ActionKind::UnloadIdleModel
+            && executor.confirmed_effect_absent(request);
+        if self.journal.has_confirmed(id) && !reloaded_provider {
             finish!(
                 ActionState::SkippedDuplicate,
                 "this action already has a confirmed effect".to_string(),
@@ -517,14 +522,41 @@ impl Coordinator {
 
     /// Restore daemon-owned values that breadram still owns.
     ///
-    /// This is what runs after a restart, on disable, on rule removal, and when a
-    /// target exits. It walks the journal newest first and, for each key it has
-    /// not already handled, restores the original value only while the value in
-    /// place is still the one breadram last wrote. Anything else means another
-    /// manager changed it, and a newer configuration is never overwritten.
+    /// This is what runs after a restart and when automatic mode turns off. It
+    /// walks the journal newest first and, for each key it has not already
+    /// handled, restores the original value only while the value in place is
+    /// still the one breadram last wrote. Anything else means another manager
+    /// changed it, and a newer configuration is never overwritten.
     pub fn recover(&mut self, executor: &dyn Executor, now_ms: u64) -> Vec<RestoreResult> {
+        self.recover_matching(executor, now_ms, |_| true)
+    }
+
+    /// Restore only the values written by the given actions.
+    ///
+    /// This is what puts back a soft limit whose scope stalled worse after the
+    /// limit: every other owned value is left alone. The ownership rule is the
+    /// same as [`Coordinator::recover`]: a value another manager changed is
+    /// skipped, never overwritten.
+    pub fn recover_actions(
+        &mut self,
+        executor: &dyn Executor,
+        now_ms: u64,
+        ids: &[ActionId],
+    ) -> Vec<RestoreResult> {
+        self.recover_matching(executor, now_ms, |id| ids.contains(&id))
+    }
+
+    fn recover_matching(
+        &mut self,
+        executor: &dyn Executor,
+        now_ms: u64,
+        mut wanted: impl FnMut(ActionId) -> bool,
+    ) -> Vec<RestoreResult> {
         let mut results = Vec::new();
         for (id, value) in self.journal.owned_values() {
+            if !wanted(id) {
+                continue;
+            }
             let outcome = match executor.read_value(&value.key) {
                 Ok(None) => RestoreOutcome::SkippedTargetGone,
                 Ok(Some(current)) if current == value.original => RestoreOutcome::SkippedNoChange,
@@ -681,6 +713,7 @@ mod tests {
             },
             control: ControlLevel::Eligible,
             limit_bytes: None,
+            ancestor_bytes: None,
         }
     }
 

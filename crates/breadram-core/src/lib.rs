@@ -15,13 +15,16 @@
 
 pub mod adapter;
 pub mod capability;
+pub mod concurrency;
 pub mod config;
 pub mod control;
 pub mod coordinator;
+pub mod events;
 pub mod execution;
 pub mod inventory;
 pub mod ipc;
 pub mod jobs;
+pub mod launch;
 pub mod mode;
 pub mod policy;
 pub mod serving;

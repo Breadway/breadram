@@ -14,12 +14,13 @@ use std::time::{Duration, Instant};
 
 use breadram_core::adapter::{
     AdapterExecutor, AdapterRegistry, CircuitConfig, HttpTransport, ProcessHookRunner, Sleeper,
+    UnixSocketRunner,
 };
 use breadram_core::config::{validate, ActionKind, Config, GatewayTracking, HintState, Priority};
-use breadram_core::control::{discover_targets, ControlExecutor, ProcessRunner};
+use breadram_core::control::{discover_targets, ControlExecutor, ControlTargets, ProcessRunner};
 use breadram_core::coordinator::{
-    ActionJournal, Cancellation, ChainedExecutor, Coordinator, Executor, OwnerToken,
-    PersistedJournal, RestoreOutcome,
+    ActionId, ActionJournal, ActionState, Cancellation, ChainedExecutor, Coordinator, Executor,
+    OwnerToken, PersistedJournal, RestoreOutcome,
 };
 use breadram_core::execution::{execute_plan, ExecutionPass};
 use breadram_core::inventory::{collect_inventory, MemoryAccounting, Workload};
@@ -31,13 +32,14 @@ use breadram_core::ipc::{
     RunningJobView, ServerMessage, StatusPayload, WorkloadSummary, WorkloadsPayload,
     MAX_MESSAGE_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR,
 };
+use breadram_core::jobs::executor::{JobExecutor, JobTargets, JOB_SCOPE_PREFIX};
 use breadram_core::jobs::{
     AdmissionQueue, PendingJob, PersistedAdmissions, MAX_PERSISTED_ADMISSIONS,
 };
 use breadram_core::policy::{
-    explain_priority, plan as plan_actions, serves_protected, ActivityEvidence, ActivitySource,
-    DebouncedActivity, Plan, PlanChannel, PlannerInput, PolicyHistory, PressureState, StateMachine,
-    MIN_IDLE_MS,
+    explain_priority, plan as plan_actions, serves_protected, ActionOutcome, ActionRecord,
+    ActivityEvidence, ActivitySource, DebouncedActivity, Plan, PlanChannel, PlannerInput,
+    PolicyHistory, PressureState, StallWatch, StateMachine, MIN_IDLE_MS,
 };
 use breadram_core::serving::{
     GatewayServer, Route as GatewayRoute, ServerConfig as GatewayConfig, TrackingCompleteness,
@@ -45,8 +47,8 @@ use breadram_core::serving::{
 };
 use breadram_core::telemetry::snapshot::MemorySnapshot;
 use breadram_core::telemetry::{
-    collect_cgroup_swap, collect_gtt, collect_host, collect_swap, Clock, GttMemory, RealFs,
-    SwapLayout, SystemClock, WorkloadSwap, CAP_GPU_GTT,
+    collect_cgroup_swap, collect_gtt, collect_host, collect_swap, parse_psi, Clock, FileSource,
+    GttMemory, RealFs, SwapLayout, SystemClock, WorkloadSwap, CAP_GPU_GTT, CGROUP_V2_ROOT,
 };
 use breadram_core::trends::{
     TrendHistory, TrendSample, KIND_HOST, KIND_PRESSURE, KIND_RECOVERY, KIND_WORKLOAD,
@@ -78,9 +80,6 @@ const DEFAULT_WAKE_LOAD_PATH: &str = "/models/load";
 /// The default router listing path a gateway wake verifies against.
 const DEFAULT_WAKE_HEALTH_PATH: &str = "/models";
 
-/// The scope unit name prefix for supervised jobs.
-const JOB_SCOPE_PREFIX: &str = "breadram-job-";
-
 /// Why the daemon could not start or stopped unexpectedly.
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
@@ -110,10 +109,10 @@ pub enum DaemonError {
     Io(#[from] std::io::Error),
 }
 
-struct SharedState {
+pub(crate) struct SharedState {
     trends: RwLock<TrendHistory>,
     trend_keys: std::collections::hash_map::RandomState,
-    published: RwLock<Published>,
+    pub(crate) published: RwLock<Published>,
     config: RwLock<Config>,
     config_version: AtomicU64,
     config_path: Option<PathBuf>,
@@ -131,7 +130,7 @@ struct SharedState {
     events: broadcast::Sender<EventPayload>,
     interval_ms: u64,
     socket_uid: u32,
-    clock: SystemClock,
+    pub(crate) clock: SystemClock,
     /// Explicitly opted-in background jobs waiting for or holding admission
     /// reservations. The daemon owns the queue and supervises what launches
     /// from it, explicitly or through the opted-in automatic loop.
@@ -210,15 +209,15 @@ const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 /// and a diagnostic bundle all describe the same instant. Nothing a client asks
 /// for can trigger a collection of its own or block the monitor.
 #[derive(Clone)]
-struct Published {
-    status: StatusPayload,
+pub(crate) struct Published {
+    pub(crate) status: StatusPayload,
     snapshot: Option<MemorySnapshot>,
     workloads: Vec<Workload>,
     /// What the inventory could read, which is its own report: a snapshot
     /// capability says nothing about whether procfs could be walked.
     inventory_capabilities: CapabilityReport,
     control_targets: usize,
-    pressure: PressureState,
+    pub(crate) pressure: PressureState,
     plan: Option<Plan>,
     /// What this pass learned from the configured providers: an endpoint that
     /// could not be read, or an answer that could not be understood. Reported
@@ -452,6 +451,7 @@ struct ProviderProbes {
     sleeper: ThreadSleeper,
     circuit: CircuitConfig,
     hooks: ProcessHookRunner,
+    sockets: UnixSocketRunner,
 }
 
 /// A sleeper that really waits.
@@ -491,6 +491,11 @@ fn refresh_adapters(
         &probes.hooks,
         clock.monotonic_ms(),
     ));
+    notes.extend(breadram_core::adapter::refresh_sockets(
+        registry,
+        &probes.sockets,
+        clock.monotonic_ms(),
+    ));
     notes
 }
 
@@ -503,6 +508,12 @@ fn refresh_adapters(
 struct PolicyRuntime {
     machine: StateMachine,
     history: PolicyHistory,
+    /// Per-scope stall rates, so a soft limit followed by a stall rise inside
+    /// the observation window is reversed.
+    stall_watch: StallWatch,
+    /// Soft limits this runtime confirmed and is still observing, until the
+    /// window ends or they are reversed: (scope, action id).
+    stall_pending: Vec<(String, ActionId)>,
     registry: AdapterRegistry,
     /// Per-scope debounced activity hints. Promotion is immediate and demotion
     /// waits for stable absence, so a focus change cannot oscillate reclaim.
@@ -519,6 +530,8 @@ impl PolicyRuntime {
         Self {
             machine: StateMachine::new(config),
             history: policy_history(config),
+            stall_watch: StallWatch::new(),
+            stall_pending: Vec::new(),
             registry,
             hints: HintState::default(),
             adapter_notes,
@@ -618,6 +631,10 @@ async fn spawn_gateway(state: Arc<SharedState>) -> Result<(), DaemonError> {
 
 fn spawn_monitor(state: Arc<SharedState>, interval: Duration) {
     tokio::spawn(async move {
+        // The optional bread bridge. It publishes pressure and honors commands
+        // only while breadd is present and speaks the supported version, and it
+        // does nothing at all otherwise.
+        let mut bridge = crate::bread::Bridge::new();
         let clock = state.clock;
         let initial_config = state.config.read().await.clone();
         let mut runtime = Some(PolicyRuntime::new(
@@ -633,6 +650,10 @@ fn spawn_monitor(state: Arc<SharedState>, interval: Duration) {
             owner_token(),
             persisted.to_journal(journal_capacity),
         ));
+        // The mode on the previous pass, so leaving automatic mode restores
+        // every owned value. The stall watch lives in the policy runtime and
+        // moves through the worker with it.
+        let mut previous_mode = initial_config.mode;
 
         // A restart restores the values breadram still owns, and only those: a
         // value something else changed is left alone, and a target that is gone
@@ -707,9 +728,20 @@ fn spawn_monitor(state: Arc<SharedState>, interval: Duration) {
             // applied once.
             let rebuild_config = config.clone();
             let cancel = state.cancel.clone();
+            // Whether this pass leaves automatic mode. It is decided here, on
+            // the configuration this pass runs under, so the worker can restore
+            // owned values while it still holds the coordinator.
+            let left_automatic = previous_mode == ManagementMode::Automatic
+                && config.mode != ManagementMode::Automatic;
             // A snapshot of the gateway's leases, so a request in flight counts
             // as active for this pass.
             let gateway_active = state.gateway_active.read().await.clone();
+            // The supervised jobs running on this pass, so a reduce action can
+            // reach their directive files, and the directory those files live
+            // in, when the daemon has a state directory at all.
+            let running_jobs: Vec<String> =
+                state.job_running.lock().await.keys().cloned().collect();
+            let directive_dir = concurrency_dir(state.state_path.as_deref());
             let collected = tokio::task::spawn_blocking(move || {
                 let mut current_runtime = current_runtime;
                 if current_runtime.config_version != current {
@@ -737,10 +769,21 @@ fn spawn_monitor(state: Arc<SharedState>, interval: Duration) {
                         plan: published.plan.as_ref(),
                         workloads: &published.workloads,
                         now_ms: published.status.observed_at_ms,
+                        host_bytes: published
+                            .snapshot
+                            .as_ref()
+                            .map(|snapshot| snapshot.meminfo.total)
+                            .unwrap_or(0),
                         cancel: &cancel,
                         registry: &current_runtime.registry,
                         probes: &probes,
                         clock: &clock,
+                        history: &mut current_runtime.history,
+                        stall_watch: &mut current_runtime.stall_watch,
+                        stall_pending: &mut current_runtime.stall_pending,
+                        left_automatic,
+                        job_directives: directive_dir,
+                        job_targets: JobTargets::for_running(running_jobs),
                     },
                 );
                 (published, current_runtime, next, pass)
@@ -799,7 +842,14 @@ fn spawn_monitor(state: Arc<SharedState>, interval: Duration) {
                     state.gateway_unloaded.lock().await.extend(unloaded);
                 }
             }
+            // Stall reversal and the disable restore already happened inside the
+            // worker, where the coordinator and the history live: a restore
+            // runs through the journal, which leaves a value another manager
+            // changed, and a target that was replaced is refused before the
+            // write, in revalidate. What remains here is the mode tracking for
+            // the next pass.
             publish_and_persist(&state, &next_coordinator, wrote).await;
+            previous_mode = state.config.read().await.mode;
             coordinator = Some(next_coordinator);
 
             let status = published.status.clone();
@@ -823,6 +873,17 @@ fn spawn_monitor(state: Arc<SharedState>, interval: Duration) {
                 {
                     drop(config);
                     auto_launch(&state).await;
+                }
+            }
+            for effect in crate::bread::tick(&state, &mut bridge) {
+                let crate::bread::CommandEffect::Mode(mode) = effect;
+                // In memory only: a bus command must not rewrite the
+                // operator's configuration file. The next pass plans under
+                // the new mode, and a restart returns to the file.
+                let mut config = state.config.write().await;
+                if config.mode != mode {
+                    config.mode = mode;
+                    state.config_version.fetch_add(1, Ordering::Relaxed);
                 }
             }
             let _ = state.events.send(EventPayload {
@@ -916,10 +977,17 @@ fn run_execution(
         plan,
         workloads,
         now_ms,
+        host_bytes,
         cancel,
         registry,
         probes,
         clock,
+        history,
+        stall_watch,
+        stall_pending,
+        left_automatic,
+        job_directives,
+        job_targets,
     } = step;
     let Some(plan) = plan else {
         return (coordinator, None);
@@ -940,18 +1008,189 @@ fn run_execution(
         &probes.sleeper,
         clock,
     )
-    .with_hook_runner(&probes.hooks);
-    let executor = ChainedExecutor::new(vec![&control, &provider]);
-    let pass = execute_with(
+    .with_hook_runner(&probes.hooks)
+    .with_socket_runner(&probes.sockets);
+    // Cooperative job controls reach only running supervised jobs, through
+    // the directive files those jobs already read. Each executor claims a
+    // disjoint set of actions, so a reduce is never sent to a host control
+    // or a provider. Without a state directory there is nowhere to write,
+    // so the executor gets no targets and declines everything honestly.
+    let jobs = match job_directives.clone() {
+        Some(dir) => JobExecutor::new(dir, job_targets.clone()),
+        None => JobExecutor::new(PathBuf::from(""), JobTargets::new()),
+    };
+    let executor = ChainedExecutor::new(vec![&control, &provider, &jobs]);
+    // Sample before this pass writes, preserving a genuine pre-write baseline.
+    let (totals, pressure_at_ms) = pressure_sample(
+        || scope_pressure_totals(&fs, &targets),
+        || clock.monotonic_ms(),
+    );
+    let risen = stall_watch.judge(&totals, pressure_at_ms);
+    // A soft limit on a scope whose stall rate is readable waits for its
+    // second reading, so the baseline it is judged against is genuinely
+    // pre-write. A scope with no readable pressure file has no signal to wait
+    // for and is never reversed, so its limit is not held back, and a scope
+    // that is not controllable still gets its journalled refusal.
+    let (staged_plan, deferred) = defer_unbaselined_limits(plan, stall_watch, &totals);
+    let mut pass = execute_with(
         &mut coordinator,
         config,
-        plan,
+        &staged_plan,
         workloads,
         &executor,
         now_ms,
         cancel,
+        host_bytes,
     );
+    if deferred > 0 {
+        // The pass says what it held back, not that nothing was proposed.
+        pass.notes
+            .retain(|note| note != "the plan proposed no action");
+        pass.notes.push(format!(
+            "{deferred} soft limit(s) deferred one tick until a stall baseline exists"
+        ));
+    }
+    // An expired pause is resumed by writing run, so the file stops saying
+    // pause even though the job would resume on its own by the deadline. The
+    // resume count comes from the pause itself.
+    if let Some(dir) = job_directives.as_ref() {
+        let now_wall = breadram_core::concurrency::unix_ms();
+        for scope in job_targets.scopes() {
+            let Some(job_id) = job_targets.get(scope) else {
+                continue;
+            };
+            match breadram_core::concurrency::resume_if_expired(dir, job_id, now_wall) {
+                Ok(Some(resumed)) => pass.notes.push(format!(
+                    "resumed {job_id} with {resumed:?} after its pause expired"
+                )),
+                Ok(None) => {}
+                Err(error) => pass
+                    .notes
+                    .push(format!("could not check the pause for {job_id}: {error}")),
+            }
+        }
+    }
+    // Every outcome is recorded, so cooldowns and escalation actually engage:
+    // a confirmed action cools its target down, a failed one counts against
+    // the next plan, and a reversed one is marked ineffective. Refusals that
+    // say nothing about the host (duplicates, replacements, unsupported
+    // targets) are not outcomes and are left out.
+    record_history_outcomes(history, workloads, &pass, now_ms);
+    // Every controllable unit is judged every tick, so a baseline exists
+    // before any limit is written, not only after one. Only a scope limited
+    // inside the observation window can be reversed, and only its own values
+    // go back: the rest of the journal is untouched.
+    settle_stall_observations(
+        &mut coordinator,
+        &control,
+        StallBooks {
+            watch: stall_watch,
+            pending: stall_pending,
+            history,
+        },
+        workloads,
+        &risen,
+        &mut pass,
+        pressure_at_ms,
+    );
+    if left_automatic {
+        let restored = coordinator.recover(&control, now_ms);
+        let put_back = restored
+            .iter()
+            .filter(|result| matches!(result.outcome, RestoreOutcome::Restored))
+            .count();
+        pass.notes.push(format!(
+            "automatic mode turned off, {put_back} owned value(s) put back"
+        ));
+        tracing::info!("automatic mode turned off, {put_back} owned value(s) restored");
+    }
     (coordinator, Some(pass))
+}
+
+/// The stall bookkeeping that follows one execution pass.
+struct StallBooks<'a> {
+    watch: &'a mut StallWatch,
+    pending: &'a mut Vec<(String, ActionId)>,
+    history: &'a mut PolicyHistory,
+}
+
+/// Reverse the limits whose stall rate rose, then keep observing the rest.
+///
+/// Only a limit still inside its observation window and still on the same
+/// workload generation can be reversed, and only its own values go back: a
+/// value another manager changed is skipped by the journal's ownership rule.
+/// A reversal is recorded `Ineffective` so the planner escalates past it, and
+/// counts as a write on the pass so the journal is republished. Limits this
+/// pass confirmed are then armed, replacing any older observation of the same
+/// scope.
+fn settle_stall_observations(
+    coordinator: &mut Coordinator,
+    executor: &dyn Executor,
+    books: StallBooks<'_>,
+    workloads: &[Workload],
+    risen: &[String],
+    pass: &mut ExecutionPass,
+    now_ms: u64,
+) {
+    let StallBooks {
+        watch: stall_watch,
+        pending: stall_pending,
+        history,
+    } = books;
+    let same_target = |scope: &str, id: &ActionId| {
+        workloads.iter().any(|w| {
+            w.id.scope == scope && ActionId::for_target(&w.id, ActionKind::CgroupSoftLimit) == *id
+        })
+    };
+    if !stall_pending.is_empty() && !risen.is_empty() {
+        let reverse: Vec<ActionId> = stall_pending
+            .iter()
+            .filter(|(scope, id)| risen.contains(scope) && same_target(scope, id))
+            .map(|(_, id)| *id)
+            .collect();
+        if !reverse.is_empty() {
+            let restored = coordinator.recover_actions(executor, now_ms, &reverse);
+            let put_back = restored
+                .iter()
+                .filter(|result| matches!(result.outcome, RestoreOutcome::Restored))
+                .count();
+            pass.reversed += put_back;
+            for (scope, _) in stall_pending.iter().filter(|(_, id)| {
+                restored
+                    .iter()
+                    .any(|r| r.id == *id && matches!(r.outcome, RestoreOutcome::Restored))
+            }) {
+                stall_watch.disarm(scope);
+                if let Some(workload) = workloads.iter().find(|w| w.id.scope == *scope) {
+                    history.record(ActionRecord {
+                        target: workload.id.clone(),
+                        kind: ActionKind::CgroupSoftLimit,
+                        at_ms: now_ms,
+                        outcome: ActionOutcome::Ineffective,
+                    });
+                }
+            }
+            pass.notes.push(format!(
+                "reversed {} soft limit(s) after a stall rise, {put_back} value(s) put back; the planner will escalate past them",
+                reverse.len()
+            ));
+            tracing::info!(
+                "a stall rise reversed {} soft limit(s), {put_back} value(s) restored",
+                reverse.len()
+            );
+        }
+    }
+    // Retain observations through the bounded window, including duplicate ticks.
+    stall_pending.retain(|(scope, id)| stall_watch.watching(scope) && same_target(scope, id));
+    for result in &pass.results {
+        if result.kind == ActionKind::CgroupSoftLimit
+            && result.state == ActionState::Confirmed
+            && stall_watch.arm(&result.scope, now_ms)
+        {
+            stall_pending.retain(|(scope, _)| *scope != result.scope);
+            stall_pending.push((result.scope.clone(), result.id));
+        }
+    }
 }
 
 /// Everything one execution pass needs beyond the coordinator itself.
@@ -960,11 +1199,120 @@ struct ExecutionStep<'a> {
     plan: Option<&'a Plan>,
     workloads: &'a [Workload],
     now_ms: u64,
+    /// Host RAM from the snapshot. Zero means unknown, which refuses a soft limit.
+    host_bytes: u64,
     cancel: &'a Cancellation,
     /// The configured providers, so a provider action can be carried out.
     registry: &'a AdapterRegistry,
     probes: &'a ProviderProbes,
     clock: &'a SystemClock,
+    /// The bounded action history. Outcomes are recorded here so the next
+    /// plan's cooldown and escalation see this pass.
+    history: &'a mut PolicyHistory,
+    /// Per-scope stall rates across ticks.
+    stall_watch: &'a mut StallWatch,
+    /// Soft limits under observation, which this pass judges.
+    stall_pending: &'a mut Vec<(String, ActionId)>,
+    /// Whether this pass leaves automatic mode, which restores everything
+    /// breadram still owns.
+    left_automatic: bool,
+    /// Where running jobs read their directives, when the daemon has a state
+    /// directory. Without one there is nothing to write or resume.
+    job_directives: Option<PathBuf>,
+    /// The supervised jobs running on this pass, keyed by workload scope.
+    job_targets: JobTargets,
+}
+
+/// Record what one pass did in the bounded action history.
+///
+/// Confirmed actions count as successes, failures and timeouts count as
+/// failures. Duplicates, replacements, busy targets, cancellations, and
+/// unsupported actions say nothing about whether the action works, so they
+/// are not recorded: recording a duplicate as a success would refresh a
+/// cooldown forever, and recording a replaced target as a failure would punish
+/// a workload for being restarted.
+fn record_history_outcomes(
+    history: &mut PolicyHistory,
+    workloads: &[Workload],
+    pass: &ExecutionPass,
+    now_ms: u64,
+) {
+    for result in &pass.results {
+        let outcome = match result.state {
+            ActionState::Confirmed => ActionOutcome::Succeeded,
+            ActionState::Failed | ActionState::TimedOut | ActionState::Denied => {
+                ActionOutcome::Failed
+            }
+            _ => continue,
+        };
+        let Some(workload) = workloads.iter().find(|w| w.id.scope == result.scope) else {
+            continue;
+        };
+        history.record(ActionRecord {
+            target: workload.id.clone(),
+            kind: result.kind,
+            at_ms: now_ms,
+            outcome,
+        });
+    }
+}
+
+/// Hold back soft limits whose stall baseline does not exist yet.
+///
+/// A limit on a scope with a readable pressure file waits until two readings
+/// give it a pre-write rate. A scope with no reading has no signal to wait
+/// for, so it is never held back, and every other action passes untouched.
+/// Returns the staged plan and how many limits were held back.
+fn defer_unbaselined_limits(
+    plan: &Plan,
+    stall_watch: &StallWatch,
+    totals: &[(String, u64)],
+) -> (Plan, usize) {
+    let mut staged = plan.clone();
+    let planned = staged.actions.len();
+    staged.actions.retain(|action| {
+        action.kind != ActionKind::CgroupSoftLimit
+            || stall_watch.has_baseline(&action.target.scope)
+            || !totals
+                .iter()
+                .any(|(scope, _)| *scope == action.target.scope)
+    });
+    let deferred = planned - staged.actions.len();
+    (staged, deferred)
+}
+
+/// The current `memory.pressure` `total` for every controllable unit.
+///
+/// A scope whose pressure file cannot be read is left out: without a reading
+/// there is no stall signal, and a missing file must never reverse a limit.
+fn scope_pressure_totals(fs: &RealFs, targets: &ControlTargets) -> Vec<(String, u64)> {
+    let mut totals = Vec::with_capacity(targets.len());
+    for target in targets.iter() {
+        let relative = target.control_group.trim_start_matches('/');
+        let path = std::path::Path::new(CGROUP_V2_ROOT)
+            .join(relative)
+            .join("memory.pressure");
+        let Ok(text) = fs.read_to_string(&path) else {
+            continue;
+        };
+        let Ok(reading) = parse_psi(&text) else {
+            continue;
+        };
+        totals.push((target.scope.clone(), reading.some.total_us));
+    }
+    totals
+}
+
+/// Timestamp the pressure batch after reading it, not at the earlier host
+/// snapshot. Collection latency varies between passes and must be included in
+/// the elapsed time used to calculate stall rates. One batch timestamp still
+/// has bounded within-batch skew; it does not claim per-file precision.
+fn pressure_sample(
+    read: impl FnOnce() -> Vec<(String, u64)>,
+    now: impl FnOnce() -> u64,
+) -> (Vec<(String, u64)>, u64) {
+    let totals = read();
+    (totals, now())
 }
 
 /// The execute step itself, over any executor.
@@ -980,6 +1328,7 @@ fn execute_with(
     executor: &dyn Executor,
     now_ms: u64,
     cancel: &Cancellation,
+    host_bytes: u64,
 ) -> ExecutionPass {
     execute_plan(
         coordinator,
@@ -990,6 +1339,7 @@ fn execute_with(
         executor,
         now_ms,
         cancel,
+        host_bytes,
     )
 }
 
@@ -1925,6 +2275,22 @@ async fn supervise_job(
         command.arg(format!("--working-directory={dir}"));
     }
     command.arg("--").args(&spec.argv);
+    // An opted-in job can read this and drop workers at its own safe point.
+    // The path is published only while the job runs, and removed when it ends,
+    // so a reused id cannot inherit a stale instruction. A job that never
+    // looks at the file is unchanged: this is not a freeze and it does not
+    // release memory the process already holds.
+    if let Some(dir) = concurrency_dir(state.state_path.as_deref()) {
+        let _ = breadram_core::concurrency::write_directive(
+            &dir,
+            &id,
+            breadram_core::concurrency::WorkerDirective::Run { workers: 1 },
+        );
+        command.env(
+            "BREADRAM_WORKERS_FILE",
+            breadram_core::concurrency::directive_path(&dir, &id),
+        );
+    }
     for entry in &spec.env {
         if let Some((key, value)) = entry.split_once('=') {
             command.env(key, value);
@@ -2057,6 +2423,9 @@ async fn finish_job(
         queue.observe_usage(id, peak);
     }
     queue.complete(id);
+    if let Some(dir) = concurrency_dir(state.state_path.as_deref()) {
+        let _ = breadram_core::concurrency::clear_directive(&dir, id);
+    }
     state.job_specs.lock().await.remove(id);
     state.job_running.lock().await.remove(id);
     {
@@ -2238,6 +2607,12 @@ fn kill_scope_unit(unit: &str, signal: &str) {
 
 /// The job queue record beside the journal state file, when there is somewhere
 /// to put it.
+/// Where a running job reads how many workers to keep.
+fn concurrency_dir(state_path: Option<&Path>) -> Option<PathBuf> {
+    let path = state_path?;
+    Some(path.parent()?.join("concurrency"))
+}
+
 fn jobs_state_path(state_path: Option<&Path>) -> Option<PathBuf> {
     let path = state_path?;
     Some(path.parent()?.join("jobs.json"))
@@ -2819,6 +3194,39 @@ fn owner_uid(path: &Path) -> std::io::Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stall_rate_uses_counter_read_spacing_not_snapshot_spacing() {
+        use std::cell::Cell;
+
+        let elapsed = Cell::new(0_u64);
+        let scope = "unit:test.scope".to_string();
+        let mut watch = StallWatch::new();
+        let sample = |read_at, total| {
+            pressure_sample(
+                || {
+                    // Simulate collection consuming time after the snapshot.
+                    elapsed.set(read_at);
+                    vec![(scope.clone(), total)]
+                },
+                || elapsed.get(),
+            )
+        };
+        let (totals, at) = sample(0, 0);
+        watch.judge(&totals, at);
+        let (totals, at) = sample(250, 25_000);
+        watch.judge(&totals, at);
+        assert!(watch.arm(&scope, at));
+
+        // Snapshot spacing would be 250 ms, but collection ends 100 ms later.
+        // Actual pressure remains 10%: 35,000 us over 350 ms. Dividing by the
+        // old snapshot spacing would fabricate a rise to 14% and reverse.
+        let (totals, at) = sample(600, 60_000);
+        assert_eq!(at, 600, "the clock is read after the counters");
+        assert!(watch.judge(&totals, at).is_empty());
+        let (totals, at) = sample(850, 90_000);
+        assert_eq!(watch.judge(&totals, at), vec![scope]);
+    }
     use breadram_core::config::{ActionKind, Automation, Budget};
 
     /// A directory that removes itself when the test ends.
@@ -2858,6 +3266,89 @@ mod tests {
 
     const GIB: u64 = 1024 * 1024 * 1024;
     const SCOPE: &str = "unit:build.service";
+
+    /// A job that exits while its pause deadline is still open is a normal
+    /// finish: the directive goes through `finish_job` like any other exit,
+    /// so no reused id can inherit the pause.
+    #[test]
+    fn a_job_that_exits_during_a_pause_leaves_no_directive() {
+        use breadram_core::concurrency::{
+            directive_path, read_directive, unix_ms, write_directive, WorkerDirective,
+        };
+        use breadram_core::jobs::PendingJob;
+        let dir = TempDir::new("finish-pause");
+        let state_path = dir.path().join("journal.json");
+        let conc = concurrency_dir(Some(&state_path)).expect("a concurrency dir");
+        write_directive(
+            &conc,
+            "job-9",
+            WorkerDirective::Pause {
+                workers: 2,
+                resume_unix_ms: unix_ms() + 60_000,
+            },
+        )
+        .unwrap();
+        assert!(directive_path(&conc, "job-9").exists());
+        let mut queue = AdmissionQueue::new(8);
+        queue
+            .submit(
+                PendingJob {
+                    id: "job-9".to_string(),
+                    reservation_bytes: GIB,
+                },
+                true,
+            )
+            .unwrap();
+        queue.admit(Some(8 * GIB), true).unwrap();
+        let (events, _receiver) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let state = Arc::new(SharedState {
+            trends: RwLock::new(TrendHistory::new(0, 0)),
+            trend_keys: std::collections::hash_map::RandomState::new(),
+            published: RwLock::new(unavailable(ManagementMode::Automatic, 0)),
+            config: RwLock::new(Config::default()),
+            config_version: AtomicU64::new(0),
+            config_path: None,
+            socket: dir.path().join("breadram.sock"),
+            journal: RwLock::new(ActionJournal::new(16)),
+            jobs: Mutex::new(queue),
+            jobs_refused: RwLock::new(Vec::new()),
+            job_specs: Mutex::new(HashMap::new()),
+            job_running: Mutex::new(HashMap::new()),
+            job_finished: Mutex::new(VecDeque::new()),
+            gateway_active: RwLock::new(Vec::new()),
+            gateway_unloaded: Mutex::new(Vec::new()),
+            execution_notes: RwLock::new(Vec::new()),
+            state_path: Some(state_path),
+            cancel: Cancellation::new(),
+            events,
+            interval_ms: 3_000,
+            socket_uid: 0,
+            clock: SystemClock::new(),
+        });
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(finish_job(
+                &state,
+                "job-9",
+                Some(0),
+                "exited cleanly".to_string(),
+                None,
+            ));
+        assert!(
+            read_directive(&conc, "job-9").is_none(),
+            "the open pause left with the job"
+        );
+        assert!(
+            state
+                .job_finished
+                .blocking_lock()
+                .iter()
+                .any(|finished| finished.id == "job-9" && finished.exit_code == Some(0)),
+            "the exit is remembered like any other finish"
+        );
+    }
 
     /// An executor that records what it was asked to do and writes nothing.
     struct FakeExecutor {
@@ -2949,6 +3440,7 @@ mod tests {
             },
             control: ControlLevel::Eligible,
             limit_bytes: None,
+            ancestor_bytes: None,
         }
     }
 
@@ -3037,6 +3529,7 @@ mod tests {
                 reason: "the workload is over its budget".to_string(),
                 expected_host_ram_delta: -(2 * GIB as i64),
                 requires_confirmed_idle: false,
+                ancestor_bytes: None,
             }],
             explanation: Vec::new(),
         }
@@ -3044,6 +3537,262 @@ mod tests {
 
     fn coordinator() -> Coordinator {
         Coordinator::new(OwnerToken("test".to_string()), 32)
+    }
+
+    /// An executor whose live value follows its writes, so a restore is real.
+    struct LiveValueExecutor {
+        inner: FakeExecutor,
+        live: std::sync::Mutex<String>,
+    }
+
+    impl LiveValueExecutor {
+        fn new() -> Self {
+            Self {
+                inner: FakeExecutor::new(),
+                live: std::sync::Mutex::new("max".to_string()),
+            }
+        }
+
+        fn set_live(&self, value: &str) {
+            *self.live.lock().unwrap() = value.to_string();
+        }
+    }
+
+    impl Executor for LiveValueExecutor {
+        fn supports(&self, kind: ActionKind) -> bool {
+            self.inner.supports(kind)
+        }
+
+        fn precondition(&self, request: &ActionRequest) -> Precondition {
+            self.inner.precondition(request)
+        }
+
+        fn apply(&self, request: &ActionRequest) -> Result<AppliedChange, ExecutorError> {
+            let change = self.inner.apply(request)?;
+            self.set_live(&(2 * GIB).to_string());
+            Ok(change)
+        }
+
+        fn confirm(&self, request: &ActionRequest) -> Confirmation {
+            self.inner.confirm(request)
+        }
+
+        fn observe(&self, target: &WorkloadId) -> MemoryObservation {
+            self.inner.observe(target)
+        }
+
+        fn read_value(&self, _key: &str) -> Result<Option<String>, ExecutorError> {
+            Ok(Some(self.live.lock().unwrap().clone()))
+        }
+
+        fn write_value(&self, _key: &str, value: &str) -> Result<(), ExecutorError> {
+            self.set_live(value);
+            Ok(())
+        }
+    }
+
+    /// A watch with a stall baseline, a limit applied through the coordinator,
+    /// and the pass that confirmed it armed.
+    struct Armed {
+        executor: LiveValueExecutor,
+        coordinator: Coordinator,
+        watch: StallWatch,
+        pending: Vec<(String, ActionId)>,
+        history: PolicyHistory,
+    }
+
+    fn armed() -> Armed {
+        let executor = LiveValueExecutor::new();
+        let mut coordinator = coordinator();
+        let mut watch = StallWatch::new();
+        let mut pending = Vec::new();
+        let mut history = PolicyHistory::new(16, 60_000, 10);
+        watch.judge(&[(SCOPE.to_string(), 0)], 0);
+        watch.judge(&[(SCOPE.to_string(), 0)], 1_000);
+        let mut pass = execute_with(
+            &mut coordinator,
+            &config(vec![ActionKind::CgroupSoftLimit]),
+            &plan(),
+            &[workload()],
+            &executor,
+            1_000,
+            &Cancellation::new(),
+            64 * GIB,
+        );
+        assert_eq!(pass.confirmed(), 1, "{}", pass.summary());
+        settle_stall_observations(
+            &mut coordinator,
+            &executor,
+            StallBooks {
+                watch: &mut watch,
+                pending: &mut pending,
+                history: &mut history,
+            },
+            &[workload()],
+            &[],
+            &mut pass,
+            1_000,
+        );
+        assert_eq!(pending.len(), 1, "the confirmed limit is observed");
+        assert!(watch.watching(SCOPE));
+        Armed {
+            executor,
+            coordinator,
+            watch,
+            pending,
+            history,
+        }
+    }
+
+    fn settle(armed: &mut Armed, workloads: &[Workload], risen: &[String]) -> ExecutionPass {
+        let mut pass = ExecutionPass::declined("nothing planned");
+        settle_stall_observations(
+            &mut armed.coordinator,
+            &armed.executor,
+            StallBooks {
+                watch: &mut armed.watch,
+                pending: &mut armed.pending,
+                history: &mut armed.history,
+            },
+            workloads,
+            risen,
+            &mut pass,
+            2_000,
+        );
+        pass
+    }
+
+    #[test]
+    fn a_risen_scope_is_put_back_recorded_ineffective_and_published() {
+        let mut armed = armed();
+        let pass = settle(&mut armed, &[workload()], &[SCOPE.to_string()]);
+
+        assert_eq!(pass.reversed, 1);
+        assert!(pass.wrote(), "a reversal-only pass must be republished");
+        assert_eq!(*armed.executor.live.lock().unwrap(), "max");
+        assert!(armed
+            .coordinator
+            .journal()
+            .history()
+            .any(|entry| entry.state == breadram_core::coordinator::ActionState::RolledBack));
+        assert!(armed
+            .history
+            .records()
+            .iter()
+            .any(|record| record.outcome == ActionOutcome::Ineffective));
+        assert!(armed.pending.is_empty());
+        assert!(!armed.watch.watching(SCOPE));
+    }
+
+    #[test]
+    fn a_scope_that_did_not_rise_stays_observed_and_untouched() {
+        let mut armed = armed();
+        let pass = settle(&mut armed, &[workload()], &[]);
+
+        assert_eq!(pass.reversed, 0);
+        assert_eq!(*armed.executor.live.lock().unwrap(), (2 * GIB).to_string());
+        assert_eq!(armed.pending.len(), 1, "the window is still open");
+        assert!(armed.watch.watching(SCOPE));
+    }
+
+    #[test]
+    fn a_value_another_manager_changed_is_not_overwritten_by_a_reversal() {
+        let mut armed = armed();
+        armed.executor.set_live("1073741824");
+        let pass = settle(&mut armed, &[workload()], &[SCOPE.to_string()]);
+
+        assert_eq!(pass.reversed, 0);
+        assert_eq!(*armed.executor.live.lock().unwrap(), "1073741824");
+        assert!(armed
+            .history
+            .records()
+            .iter()
+            .all(|record| record.outcome != ActionOutcome::Ineffective));
+    }
+
+    #[test]
+    fn a_replaced_target_is_neither_reversed_nor_kept_under_observation() {
+        let mut armed = armed();
+        let mut replaced = workload();
+        replaced.id.generation = 99;
+        let pass = settle(&mut armed, &[replaced], &[SCOPE.to_string()]);
+
+        assert_eq!(pass.reversed, 0);
+        assert_eq!(*armed.executor.live.lock().unwrap(), (2 * GIB).to_string());
+        assert!(armed.pending.is_empty(), "the stale observation is dropped");
+    }
+
+    #[test]
+    fn a_new_confirmation_replaces_the_older_observation_of_the_same_scope() {
+        let mut armed = armed();
+        let mut pass = ExecutionPass::declined("again");
+        pass.results = armed
+            .coordinator
+            .journal()
+            .history()
+            .filter(|entry| entry.kind == Some(ActionKind::CgroupSoftLimit))
+            .map(|entry| breadram_core::coordinator::ActionResult {
+                id: entry.id,
+                scope: entry.scope.clone(),
+                kind: ActionKind::CgroupSoftLimit,
+                state: breadram_core::coordinator::ActionState::Confirmed,
+                detail: String::new(),
+                effect: None,
+            })
+            .collect();
+        settle_stall_observations(
+            &mut armed.coordinator,
+            &armed.executor,
+            StallBooks {
+                watch: &mut armed.watch,
+                pending: &mut armed.pending,
+                history: &mut armed.history,
+            },
+            &[workload()],
+            &[],
+            &mut pass,
+            3_000,
+        );
+        assert_eq!(armed.pending.len(), 1, "no duplicate observation is queued");
+    }
+
+    #[test]
+    fn a_limit_waits_for_its_baseline_only_when_a_stall_signal_exists() {
+        let mut watch = StallWatch::new();
+        let readable = vec![(SCOPE.to_string(), 0)];
+
+        // First reading: the scope is readable but has no rate yet.
+        watch.judge(&readable, 1_000);
+        let (staged, deferred) = defer_unbaselined_limits(&plan(), &watch, &readable);
+        assert_eq!(deferred, 1);
+        assert!(staged.actions.is_empty());
+
+        // Second reading: the baseline exists and the limit goes through.
+        watch.judge(&readable, 2_000);
+        let (staged, deferred) = defer_unbaselined_limits(&plan(), &watch, &readable);
+        assert_eq!(deferred, 0);
+        assert_eq!(staged.actions.len(), 1);
+    }
+
+    #[test]
+    fn a_scope_with_no_pressure_reading_is_never_held_back() {
+        // No reading will ever arrive, so waiting would starve the limit. It
+        // is also never reversed, so applying it keeps the earlier behavior.
+        let watch = StallWatch::new();
+        let (staged, deferred) = defer_unbaselined_limits(&plan(), &watch, &[]);
+        assert_eq!(deferred, 0);
+        assert_eq!(staged.actions.len(), 1);
+    }
+
+    #[test]
+    fn deferral_leaves_other_actions_alone() {
+        let mut plan = plan();
+        plan.actions[0].kind = ActionKind::UnloadIdleModel;
+        let watch = StallWatch::new();
+        let readable = vec![(SCOPE.to_string(), 0)];
+        let (staged, deferred) = defer_unbaselined_limits(&plan, &watch, &readable);
+        assert_eq!(deferred, 0);
+        assert_eq!(staged.actions.len(), 1);
     }
 
     #[test]
@@ -3060,6 +3809,7 @@ mod tests {
             &executor,
             1_000,
             &Cancellation::new(),
+            64 * 1024 * 1024 * 1024,
         );
 
         assert_eq!(executor.applies(), 1);
@@ -3103,6 +3853,7 @@ mod tests {
             &executor,
             1_000,
             &Cancellation::new(),
+            64 * 1024 * 1024 * 1024,
         );
 
         assert_eq!(executor.applies(), 0, "monitor mode must not write");
@@ -3125,6 +3876,7 @@ mod tests {
             &executor,
             1_000,
             &Cancellation::new(),
+            64 * 1024 * 1024 * 1024,
         );
 
         assert_eq!(executor.applies(), 0);
@@ -3153,11 +3905,48 @@ mod tests {
                 &executor,
                 1_000,
                 &Cancellation::new(),
+                64 * 1024 * 1024 * 1024,
             );
         }
 
         assert_eq!(executor.applies(), 1, "a confirmed action is not repeated");
         assert_eq!(coordinator.journal().len(), 3);
+    }
+
+    #[test]
+    fn history_records_outcomes_but_not_refusals() {
+        use breadram_core::coordinator::{ActionId, ActionResult};
+        let target = workload().id;
+        let result = |state: breadram_core::coordinator::ActionState| ActionResult {
+            id: ActionId::for_target(&target, ActionKind::CgroupSoftLimit),
+            scope: target.scope.clone(),
+            kind: ActionKind::CgroupSoftLimit,
+            state,
+            detail: String::new(),
+            effect: None,
+        };
+        let pass = ExecutionPass {
+            requests: Vec::new(),
+            results: vec![
+                result(breadram_core::coordinator::ActionState::Confirmed),
+                result(breadram_core::coordinator::ActionState::Failed),
+                result(breadram_core::coordinator::ActionState::SkippedDuplicate),
+                result(breadram_core::coordinator::ActionState::Superseded),
+            ],
+            notes: Vec::new(),
+            reversed: 0,
+        };
+        let mut history = PolicyHistory::new(16, 60_000, 10);
+        record_history_outcomes(&mut history, &[workload()], &pass, 1_000);
+        assert_eq!(
+            history.len(),
+            2,
+            "only the success and the failure are outcomes"
+        );
+        assert!(
+            history.is_cooling_down(&target, 1_001, 30_000),
+            "a recorded action cools its target down"
+        );
     }
 
     #[test]
@@ -3264,6 +4053,7 @@ mod tests {
             &executor,
             1_000,
             &Cancellation::new(),
+            64 * 1024 * 1024 * 1024,
         );
         let stored = PersistedJournal::from_journal(coordinator.journal());
         write_state_file(&path, &stored.encode().expect("encodes")).expect("writes");

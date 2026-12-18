@@ -24,6 +24,7 @@
 //!   endpoint answering `404` or `405` for a model administration surface is
 //!   recorded as unsupported rather than guessed at.
 
+pub mod breadsearch;
 pub mod capability;
 pub mod executor;
 pub mod hook;
@@ -34,6 +35,10 @@ pub mod ollama;
 pub mod probe;
 pub mod vllm;
 
+pub use breadsearch::{
+    is_breadsearch_url, socket_path_for, BreadsearchAdapter, SocketError, SocketRunner, SocketSpec,
+    UnixSocketRunner,
+};
 pub use capability::{AdapterCapabilities, AdapterCapability, CAPABILITY_PROBE_VERSION};
 pub use executor::{AdapterExecutor, DEFAULT_OPERATION_TIMEOUT_MS, MAX_ERROR_EXCERPT_CHARS};
 pub use hook::{
@@ -375,9 +380,38 @@ pub trait WorkloadAdapter: Send + Sync {
     }
 
     /// Run this adapter's hook program once and record what came back.
+    /// The default does nothing, so adapters without a hook cost nothing.
+    /// The socket this adapter reads and writes, when it speaks a daemon
+    /// socket rather than HTTP or a hook program. Only [`BreadsearchAdapter`]
+    /// returns one; the default keeps every other adapter compiling unchanged
+    /// and lets the executor find the socket owner without downcasting.
+    fn socket_spec(&self) -> Option<SocketSpec> {
+        None
+    }
+
+    /// Record a socket answer outside the refresh path.
     ///
-    /// The default does nothing, so adapters without a hook cost nothing on a
-    /// refresh pass.
+    /// The default ignores it, which is right for every adapter that never
+    /// touches a socket.
+    fn note_socket_result(
+        &self,
+        _result: Result<String, crate::adapter::breadsearch::SocketError>,
+        _at_ms: u64,
+    ) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Read this adapter's daemon socket once and record what came back.
+    ///
+    /// The default does nothing, so adapters without a socket cost nothing on
+    /// a refresh pass.
+    fn refresh_socket(
+        &self,
+        _runner: &dyn crate::adapter::breadsearch::SocketRunner,
+        _at_ms: u64,
+    ) -> Vec<String> {
+        Vec::new()
+    }
     fn refresh_hook(&self, _runner: &dyn HookRunner, _at_ms: u64) -> Vec<String> {
         Vec::new()
     }
@@ -511,7 +545,7 @@ impl AdapterRegistry {
                     ));
                     if provider.allow_automation {
                         notes.push(format!(
-                            "provider {} may unload a router model when automation allows it; the unload is confirmed by the exact model id and its status, and no host or device memory change is measured",
+                            "provider {} has a router unload API, but automatic unload of a loaded model is unavailable: residency does not prove idleness and this adapter has no complete request activity signal; native sleep remains observed, and no host or device memory change is measured",
                             provider.name
                         ));
                     } else {
@@ -528,6 +562,44 @@ impl AdapterRegistry {
                         scope.to_string(),
                     )));
                     notes.push(format!("provider {}: vLLM controls unavailable pending coordinated restore and real inference verification", provider.name));
+                }
+                ProviderKind::Breadsearch => {
+                    match socket_path_for_endpoint(&provider.url) {
+                        Some(socket_path) => {
+                            let mut observation = vec![
+                                AdapterCapability::Inventory,
+                                AdapterCapability::Activity,
+                            ];
+                            if provider.allow_automation {
+                                observation.push(AdapterCapability::UnloadModel);
+                            }
+                            let capabilities =
+                                AdapterCapabilities::configured(&observation);
+                            registry.register(Box::new(
+                                BreadsearchAdapter::new(
+                                    provider.name.clone(),
+                                    socket_path,
+                                    scope.to_string(),
+                                )
+                                .with_capabilities(capabilities),
+                            ));
+                            if provider.allow_automation {
+                                notes.push(format!(
+                                    "provider {} may unload the breadmill model when automation allows it; the unload is confirmed by a fresh status read, and the next search reloads the model on demand",
+                                    provider.name
+                                ));
+                            } else {
+                                notes.push(format!(
+                                    "provider {} is observation only: automation is off, so no unload is offered",
+                                    provider.name
+                                ));
+                            }
+                        }
+                        None => notes.push(format!(
+                            "provider {} is a breadsearch endpoint without a breadsearch:<socket path> url, so it contributes nothing",
+                            provider.name
+                        )),
+                    }
                 }
                 other => notes.push(format!(
                     "provider {} speaks {other:?}, which this build has no adapter for yet",
@@ -654,6 +726,21 @@ impl AdapterRegistry {
             .collect()
     }
 
+    /// Read every socket daemon once and record what came back.
+    ///
+    /// Notes come back in registration order. Adapters without a socket do
+    /// nothing here.
+    pub fn refresh_sockets(
+        &self,
+        runner: &dyn crate::adapter::breadsearch::SocketRunner,
+        at_ms: u64,
+    ) -> Vec<String> {
+        self.adapters
+            .iter()
+            .flat_map(|adapter| adapter.refresh_socket(runner, at_ms))
+            .collect()
+    }
+
     /// An activity source the policy core can consume.
     ///
     /// This is the whole bridge. Policy sees [`ActivitySource`] and never learns
@@ -664,6 +751,19 @@ impl AdapterRegistry {
             workloads,
         }
     }
+}
+
+/// The socket path a breadsearch endpoint URL names.
+///
+/// Endpoint URLs look like `breadsearch:/run/user/1000/breadmill.sock`. The
+/// path must be absolute: a relative socket path is a configuration mistake,
+/// not something to resolve against a daemon working directory.
+fn socket_path_for_endpoint(url: &str) -> Option<String> {
+    let path = url.strip_prefix("breadsearch:")?;
+    if !path.starts_with('/') || path.contains('\0') {
+        return None;
+    }
+    Some(path.to_string())
 }
 
 /// Read every configured endpoint once and record what came back.
@@ -709,6 +809,20 @@ pub fn refresh_hooks(
     registry.refresh_hooks(runner, at_ms)
 }
 
+/// Read every socket daemon once and record what came back.
+///
+/// Only adapters that speak a daemon socket do anything here; every other
+/// adapter is skipped by its own default. A read that failed is recorded as a
+/// failed reading rather than leaving the previous success in place, and the
+/// returned notes name the daemon that could not be read.
+pub fn refresh_sockets(
+    registry: &AdapterRegistry,
+    runner: &dyn crate::adapter::breadsearch::SocketRunner,
+    at_ms: u64,
+) -> Vec<String> {
+    registry.refresh_sockets(runner, at_ms)
+}
+
 /// The bridge from the adapter registry to the policy core.
 pub struct RegistryActivity<'a> {
     registry: &'a AdapterRegistry,
@@ -733,6 +847,28 @@ mod tests {
     use super::*;
     use crate::inventory::{ControlLevel, MemoryAccounting};
 
+    #[test]
+    fn llama_automation_note_does_not_claim_loaded_model_relief() {
+        let config = Config::from_toml(
+            r#"
+[[providers]]
+name = "llama"
+kind = "llama_cpp"
+url = "http://127.0.0.1:8080"
+scope = "unit:llama.service"
+allow_automation = true
+"#,
+        )
+        .expect("valid local provider");
+        let (_, notes) = AdapterRegistry::from_config(&config);
+        assert!(notes
+            .iter()
+            .any(|note| note.contains("automatic unload of a loaded model is unavailable")));
+        assert!(!notes
+            .iter()
+            .any(|note| note.contains("may unload a router model")));
+    }
+
     fn workload(scope: &str) -> Workload {
         Workload {
             id: WorkloadId {
@@ -746,6 +882,7 @@ mod tests {
             },
             control: ControlLevel::Eligible,
             limit_bytes: None,
+            ancestor_bytes: None,
         }
     }
 
