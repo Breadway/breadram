@@ -1,0 +1,63 @@
+name: dev release build
+
+# GitHub-hosted build half of the dev track (INFRA-327): builds the
+# dev-track binaries on ubuntu-latest exactly as the Forgejo
+# dev-release build step does (dev-deps resolution to main, no
+# --locked for docker-style repos). Publishing to dl.breadway.dev
+# stays on the Forgejo dev-release workflow during the dual-run.
+on:
+  push:
+    branches: ['main']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: checkout
+        run: |
+          set -euo pipefail
+          rm -rf src && mkdir src
+          git clone --branch "${GITHUB_REF_NAME}" --depth 1 \
+            "https://github.com/${GITHUB_REPOSITORY}.git" src
+
+      - name: clone bread-ecosystem (main)
+        run: |
+          set -euo pipefail
+          ECOSYSTEM_CI_DIR="$(mktemp -d /tmp/bread-ecosystem-dev-XXXXXX)"
+          git clone --branch main https://git.breadway.dev/Breadway/bread-ecosystem.git "${ECOSYSTEM_CI_DIR}"
+          echo "ECOSYSTEM_CI_DIR=${ECOSYSTEM_CI_DIR}" >> "$GITHUB_ENV"
+
+      - name: resolve dev dependencies to main
+        run: |
+          set -euo pipefail
+          cd src
+          bash "${ECOSYSTEM_CI_DIR}/scripts/dev-deps.sh" --root .
+          rm -rf "${ECOSYSTEM_CI_DIR}"
+
+      - name: build
+        run: cd src && bash ci/build.sh cargo build --release -p breadramd -p breadram-cli --target-dir target
+
+      - name: stage artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "src/target/release/breadramd" "dist/breadramd-x86_64"
+          strip "dist/breadramd-x86_64"
+          sha256sum "dist/breadramd-x86_64" | awk '{print $1}' > "dist/breadramd-x86_64.sha256"
+          cp "src/target/release/breadram" "dist/breadram-x86_64"
+          strip "dist/breadram-x86_64"
+          sha256sum "dist/breadram-x86_64" | awk '{print $1}' > "dist/breadram-x86_64.sha256"
+          cp "src/packaging/breadram.service" dist/
+          cp "src/packaging/breadram.toml.example" dist/
+          cp "src/LICENSE" dist/
+          cp "src/bakery.toml" dist/
+          cp "src/dev-deps.lock.txt" dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: breadram-dev-binaries
+          path: dist/
