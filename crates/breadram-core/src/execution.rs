@@ -137,7 +137,8 @@ pub fn requests_for_plan(
             action.reason.clone(),
             now_ms,
         )
-        .with_expected_host_ram_delta(action.expected_host_ram_delta);
+        .with_expected_host_ram_delta(action.expected_host_ram_delta)
+        .with_expected_device_ram_delta(action.expected_device_ram_delta);
         if let Some(value) = value_to_apply(
             action.kind,
             config,
@@ -374,6 +375,7 @@ mod tests {
             kind: ActionKind::CgroupSoftLimit,
             reason: "the workload is over its budget".to_string(),
             expected_host_ram_delta: -(2 * GIB as i64),
+            expected_device_ram_delta: 0,
             requires_confirmed_idle: false,
             ancestor_bytes: None,
         }
@@ -667,6 +669,22 @@ mod tests {
             "one failure must not stop the pass"
         );
         assert_eq!(coordinator.journal().len(), 2);
+    }
+
+    #[test]
+    fn a_planned_device_delta_reaches_the_request() {
+        let workloads = vec![workload("unit:build.service", 5, 6 * GIB)];
+        let settings = config(vec![ActionKind::SleepModel], None);
+        let action = PlannedAction {
+            kind: ActionKind::SleepModel,
+            expected_device_ram_delta: -(4 * GIB as i64),
+            ..soft_limit("unit:build.service", 5)
+        };
+        let (requests, _) =
+            requests_for_plan(&plan(vec![action]), &settings, &workloads, NOW_MS, 64 * GIB);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].expected_host_ram_delta, -(2 * GIB as i64));
+        assert_eq!(requests[0].expected_device_ram_delta, -(4 * GIB as i64));
     }
 
     #[test]

@@ -66,6 +66,51 @@ pub const RELOAD_WEIGHTS_METHOD: &str = "reload_weights";
 /// ordered restore below.
 pub const SLEEP_LEVEL: u32 = 2;
 
+/// One ordered request in the level 2 wake sequence.
+///
+/// Shared by the adapter and the gateway so both drive the same weights,
+/// reload, KV cache order rather than two drifting copies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeStep {
+    /// Position in the sequence, counting from one.
+    pub ordinal: u8,
+    /// Short name for a failure that names the step.
+    pub label: &'static str,
+    /// HTTP method.
+    pub method: OperationMethod,
+    /// Request target path plus any query.
+    pub path: String,
+    /// Optional JSON body.
+    pub body: Option<String>,
+}
+
+/// The ordered level 2 wake requests: weights, reload, KV cache.
+pub fn wake_sequence() -> [WakeStep; 3] {
+    [
+        WakeStep {
+            ordinal: 1,
+            label: "allocate weights",
+            method: OperationMethod::Post,
+            path: format!("{WAKE_PATH}?tags=weights"),
+            body: None,
+        },
+        WakeStep {
+            ordinal: 2,
+            label: "reload weights",
+            method: OperationMethod::Post,
+            path: COLLECTIVE_RPC_PATH.to_string(),
+            body: Some(format!("{{\"method\":{RELOAD_WEIGHTS_METHOD:?}}}")),
+        },
+        WakeStep {
+            ordinal: 3,
+            label: "allocate kv cache",
+            method: OperationMethod::Post,
+            path: format!("{WAKE_PATH}?tags=kv_cache"),
+            body: None,
+        },
+    ]
+}
+
 /// One configured vLLM server, treated as one workload even when its
 /// workers are distributed across ranks or nodes.
 ///
@@ -451,57 +496,33 @@ impl WorkloadAdapter for VllmAdapter {
             return Vec::new();
         }
         state.restore = RestoreState::default();
-        vec![
-            AdapterOperation {
+        let steps = wake_sequence();
+        let notes = [
+            "wake step 1 of 3: allocate weight memory on every worker; weights are still missing, so nothing may be served yet",
+            "wake step 2 of 3: reload the weights collectively on every worker; a worker that fails here invalidates the whole restoration",
+            "wake step 3 of 3: allocate the KV cache on every worker; serving resumes only after the backend also reports itself fully awake",
+        ];
+        steps
+            .into_iter()
+            .enumerate()
+            .map(|(index, step)| AdapterOperation {
                 kind: ActionKind::SleepModel,
                 request: OperationRequest {
-                    method: OperationMethod::Post,
-                    url: format!("{}{WAKE_PATH}?tags=weights", self.endpoint),
+                    method: step.method,
+                    url: format!("{}{}", self.endpoint, step.path),
                     auth: super::probe::Auth::None,
-                    body: None,
+                    body: step.body,
                 },
                 expected_host_ram_delta: 0,
                 expected_device_ram_delta: 0,
                 reversible: false,
-                note: "wake step 1 of 3: allocate weight memory on every worker; weights are still missing, so nothing may be served yet".to_string(),
+                note: notes[index].to_string(),
                 confirmation: Confirmation::sleeping(
                     ProbeRequest::get(self.sleeping_url()),
-                    true,
+                    index != 2,
                 ),
-            },
-            AdapterOperation {
-                kind: ActionKind::SleepModel,
-                request: OperationRequest::post(
-                    format!("{}{COLLECTIVE_RPC_PATH}", self.endpoint),
-                    format!("{{\"method\":{RELOAD_WEIGHTS_METHOD:?}}}"),
-                ),
-                expected_host_ram_delta: 0,
-                expected_device_ram_delta: 0,
-                reversible: false,
-                note: "wake step 2 of 3: reload the weights collectively on every worker; a worker that fails here invalidates the whole restoration".to_string(),
-                confirmation: Confirmation::sleeping(
-                    ProbeRequest::get(self.sleeping_url()),
-                    true,
-                ),
-            },
-            AdapterOperation {
-                kind: ActionKind::SleepModel,
-                request: OperationRequest {
-                    method: OperationMethod::Post,
-                    url: format!("{}{WAKE_PATH}?tags=kv_cache", self.endpoint),
-                    auth: super::probe::Auth::None,
-                    body: None,
-                },
-                expected_host_ram_delta: 0,
-                expected_device_ram_delta: 0,
-                reversible: false,
-                note: "wake step 3 of 3: allocate the KV cache on every worker; serving resumes only after the backend also reports itself fully awake".to_string(),
-                confirmation: Confirmation::sleeping(
-                    ProbeRequest::get(self.sleeping_url()),
-                    false,
-                ),
-            },
-        ]
+            })
+            .collect()
     }
 
     fn note_wake_step(&self, index: usize, success: bool) {

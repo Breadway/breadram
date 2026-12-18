@@ -13,7 +13,8 @@
 //!    routine policy cannot reach for one.
 //! 2. Any proposed action that would increase host memory is discarded while the
 //!    host is under pressure, which includes provider offload actions that move
-//!    device memory into CPU RAM.
+//!    device memory into CPU RAM. Device pressure is a separate input, and only
+//!    actions with negative expected device delta count as its relief.
 
 pub mod activity;
 pub mod budget;
@@ -31,4 +32,4 @@ pub use planner::{
     budget_for, explain_priority, is_action_protected, plan, serves_protected, Plan, PlanChannel,
     PlannedAction, PlannerInput, MAX_ACTIONS_CRITICAL, MAX_ACTIONS_PRESSURED, MIN_IDLE_MS,
 };
-pub use state::{PressureState, StateMachine, RELEASE_FRACTION};
+pub use state::{DevicePressure, PressureState, StateMachine, RELEASE_FRACTION};

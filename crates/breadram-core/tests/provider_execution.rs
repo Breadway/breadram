@@ -33,7 +33,8 @@ use breadram_core::coordinator::{
 use breadram_core::execution::{execute_plan, ExecutionPass};
 use breadram_core::inventory::{ControlLevel, MemoryAccounting, Workload, WorkloadId};
 use breadram_core::policy::{
-    plan, Plan, PlanChannel, PlannerInput, PolicyHistory, PressureState, StateMachine,
+    plan, DevicePressure, Plan, PlanChannel, PlannerInput, PolicyHistory, PressureState,
+    StateMachine,
 };
 use breadram_core::serving::TrackingCompleteness;
 use breadram_core::telemetry::fs::Clock;
@@ -214,6 +215,7 @@ impl Harness {
         let plan = plan(
             PlannerInput {
                 state,
+                device_pressure: DevicePressure::Unknown,
                 snapshot: &observation,
                 workloads: &workloads,
                 config: &config,
@@ -384,6 +386,7 @@ fn a_backend_with_a_request_in_flight_is_never_written_to() {
     let plan = plan(
         PlannerInput {
             state: PressureState::Critical,
+            device_pressure: DevicePressure::Unknown,
             snapshot: &observation,
             workloads: &workloads,
             config: &config,

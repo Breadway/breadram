@@ -16,7 +16,8 @@ use breadram_core::inventory::{
     collect_inventory, ControlLevel, MemoryAccounting, Workload, WorkloadId, CAP_PROC_INVENTORY,
 };
 use breadram_core::policy::{
-    plan, ActionOutcome, ActionRecord, PlanChannel, PlannerInput, PolicyHistory, PressureState,
+    plan, ActionOutcome, ActionRecord, DevicePressure, PlanChannel, PlannerInput, PolicyHistory,
+    PressureState,
 };
 use breadram_core::telemetry::fs::{RealFs, SystemClock};
 use breadram_core::telemetry::{
@@ -90,6 +91,7 @@ fn plan_with(
     plan(
         PlannerInput {
             state: PressureState::Critical,
+            device_pressure: DevicePressure::Unknown,
             snapshot: &snapshot,
             workloads,
             config,
@@ -345,6 +347,7 @@ fn a_history_record_can_mark_an_adapter_action_ineffective() {
     let plan = plan(
         PlannerInput {
             state: PressureState::Critical,
+            device_pressure: DevicePressure::Unknown,
             snapshot: &snapshot,
             workloads: &workloads,
             config: &config,

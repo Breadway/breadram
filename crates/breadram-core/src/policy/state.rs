@@ -49,6 +49,62 @@ impl PressureState {
     }
 }
 
+/// Device memory pressure, separate from host RAM pressure.
+///
+/// Missing or stale device evidence is `Unknown`, which is never treated as
+/// pressure and never treated as relief. Only a readable device total and used
+/// figure can establish either healthy or pressured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DevicePressure {
+    /// Nothing proved the device usage, for example no GTT total was readable.
+    #[default]
+    Unknown,
+    /// The device reports room.
+    Healthy,
+    /// The device is nearly exhausted.
+    Pressured,
+}
+
+impl DevicePressure {
+    /// Whether the device is under pressure.
+    pub fn is_under_pressure(self) -> bool {
+        matches!(self, DevicePressure::Pressured)
+    }
+
+    /// Derive device pressure from used and total bytes.
+    ///
+    /// A missing, zero-total, or unreadable figure is `Unknown`, never zero
+    /// pressure or a fabricated healthy reading. The same low-available
+    /// fraction the host uses for critical memory sets the device threshold.
+    pub fn from_usage(
+        used_bytes: Option<u64>,
+        total_bytes: Option<u64>,
+        low_available_fraction: f64,
+    ) -> Self {
+        match (used_bytes, total_bytes) {
+            (Some(used), Some(total)) if total > 0 => {
+                let available = total.saturating_sub(used.min(total)) as f64 / total as f64;
+                if available <= low_available_fraction {
+                    Self::Pressured
+                } else {
+                    Self::Healthy
+                }
+            }
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl fmt::Display for DevicePressure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            DevicePressure::Unknown => "unknown",
+            DevicePressure::Healthy => "healthy",
+            DevicePressure::Pressured => "pressured",
+        })
+    }
+}
+
 impl fmt::Display for PressureState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = match self {
@@ -388,5 +444,31 @@ mod tests {
         let mut snapshot = snapshot(1_000, Some(1.0), 0.5);
         snapshot.meminfo.available = None;
         assert_eq!(machine.observe(&snapshot), PressureState::Healthy);
+    }
+
+    #[test]
+    fn device_pressure_requires_readable_used_and_total() {
+        assert_eq!(
+            DevicePressure::from_usage(Some(96), Some(100), 0.05),
+            DevicePressure::Pressured
+        );
+        assert_eq!(
+            DevicePressure::from_usage(Some(50), Some(100), 0.05),
+            DevicePressure::Healthy
+        );
+        assert_eq!(
+            DevicePressure::from_usage(None, Some(100), 0.05),
+            DevicePressure::Unknown
+        );
+        assert_eq!(
+            DevicePressure::from_usage(Some(96), None, 0.05),
+            DevicePressure::Unknown
+        );
+        assert_eq!(
+            DevicePressure::from_usage(Some(0), Some(0), 0.05),
+            DevicePressure::Unknown
+        );
+        assert!(!DevicePressure::Unknown.is_under_pressure());
+        assert!(DevicePressure::Pressured.is_under_pressure());
     }
 }
