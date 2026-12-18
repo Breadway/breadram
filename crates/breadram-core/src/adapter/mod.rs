@@ -612,7 +612,7 @@ impl AdapterRegistry {
                     ));
                     if provider.allow_automation {
                         notes.push(format!(
-                            "provider {} has a router unload API, but automatic unload of a loaded model is unavailable: residency does not prove idleness and this adapter has no complete request activity signal; native sleep remains observed, and no host or device memory change is measured",
+                            "provider {} uses router unload with a slot-polling idle proxy: automatic unload requires fresh GET /slots?model=<id> readings with no processing slot for the idle window; a request that begins and ends between polls is unobserved, and /slots is not on the documented native-sleep exemption list",
                             provider.name
                         ));
                     } else {
@@ -949,7 +949,7 @@ mod tests {
     use crate::inventory::{ControlLevel, MemoryAccounting};
 
     #[test]
-    fn llama_automation_note_does_not_claim_loaded_model_relief() {
+    fn llama_automation_note_names_the_slot_polling_proxy_and_its_profile() {
         let config = Config::from_toml(
             r#"
 [[providers]]
@@ -964,10 +964,13 @@ allow_automation = true
         let (_, notes) = AdapterRegistry::from_config(&config);
         assert!(notes
             .iter()
-            .any(|note| note.contains("automatic unload of a loaded model is unavailable")));
+            .any(|note| note.contains("slot-polling idle proxy")));
+        assert!(notes
+            .iter()
+            .any(|note| note.contains("between polls is unobserved")));
         assert!(!notes
             .iter()
-            .any(|note| note.contains("may unload a router model")));
+            .any(|note| note.contains("has no complete request activity signal")));
     }
 
     fn workload(scope: &str) -> Workload {

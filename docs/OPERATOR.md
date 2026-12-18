@@ -84,9 +84,12 @@ active and nothing is planned against it. That conservative direction is
 deliberate. The full lifecycle is in `docs/SERVING-COORDINATION.md`.
 
 Known limit: the llama.cpp adapter can unload through the router API as a
-confirmed operation, but daemon policy does not automatically unload a loaded
-llama.cpp model, because loaded residency does not prove idleness without the
-gateway signal above.
+confirmed operation, and it now derives an idle signal from slot polling:
+loaded router models are releasable only after fresh `GET /slots?model=<id>`
+readings show no processing slot for the policy idle window and no gateway
+lease is active. Polling is a proxy: a request that starts and ends between
+polls is not observed, and `/slots` is not on the documented native-sleep
+exemption list. Missing or failed slot readings remain unknown and refuse unload.
 
 ## Job controls
 
