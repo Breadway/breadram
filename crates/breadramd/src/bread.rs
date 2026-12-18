@@ -15,7 +15,15 @@
 use std::sync::{Arc, Mutex};
 
 use bread_utils::bread_client::{BreadClient, BreadEvent, Subscription};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use breadram_core::events::{valid_command_namespace, PendingCommands};
+use breadram_core::help::{
+    parse_presence, pss_bytes_for_tree, should_unload, UNLOAD_TARGET_APP, UNLOAD_VERB,
+};
+use breadram_core::policy::PressureState;
 use breadram_core::telemetry::Clock;
 use breadram_core::ManagementMode;
 use serde_json::{json, Value};
@@ -61,6 +69,9 @@ pub struct Bridge {
     checked_at_ms: u64,
     /// Whether the bus answered with a compatible version last time.
     supported: bool,
+    /// The (pid, since) of the hidden resident help window an unload was
+    /// last emitted for, so one hide produces at most one request.
+    help_unload_emitted: Option<(u32, u64)>,
     /// Test double for the version the bus reports. `None` asks the real bus.
     version_override: Option<Option<String>>,
 }
@@ -97,6 +108,7 @@ impl Bridge {
             inbox,
             checked_at_ms: 0,
             supported: false,
+            help_unload_emitted: None,
             version_override: None,
         }
     }
@@ -142,6 +154,7 @@ pub(crate) fn tick(state: &Arc<SharedState>, bridge: &mut Bridge) -> Vec<Command
         return Vec::new();
     }
     publish_pressure(state, bridge);
+    maybe_unload_hidden_help(state, bridge);
     take_commands(state, bridge)
 }
 
@@ -180,6 +193,117 @@ fn publish_pressure(state: &Arc<SharedState>, bridge: &Bridge) {
             "observed_at_ms": published.status.observed_at_ms,
         }),
     );
+}
+
+/// Ask breadhelp to unload a hidden resident window under pressure.
+///
+/// Soft friction only (RAM-93): the host must be pressured or critical,
+/// the window must be hidden (never visible) and resident for at least
+/// the core minimum, the pid in the presence file must still be a live
+/// breadhelp process, and each hide is asked about at most once. The
+/// unload itself is breadhelp's call: it quits a hidden resident window
+/// and ignores the request otherwise, and the next open cold-starts, so
+/// nothing is lost and nothing is killed by breadram. With no bus this
+/// never runs (tick already gated on a compatible bus), and help is
+/// unaffected.
+fn maybe_unload_hidden_help(state: &Arc<SharedState>, bridge: &mut Bridge) {
+    let pressured_or_worse = match state.published.try_read() {
+        Ok(published) => matches!(
+            published.pressure,
+            PressureState::Pressured | PressureState::Critical
+        ),
+        Err(_) => return,
+    };
+    if !pressured_or_worse {
+        return;
+    }
+    let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") else {
+        return;
+    };
+    let presence_path = PathBuf::from(runtime_dir).join("breadhelp-window.json");
+    let Ok(body) = std::fs::read_to_string(&presence_path) else {
+        return;
+    };
+    let Some(presence) = parse_presence(&body) else {
+        return;
+    };
+    if bridge.help_unload_emitted == Some((presence.pid, presence.since)) {
+        return;
+    }
+    let now_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    if !should_unload(&presence, now_s, true) {
+        return;
+    }
+    let proc_root = Path::new("/proc");
+    if !is_live_breadhelp(presence.pid, proc_root) {
+        return;
+    }
+    // The PSS figure (breadhelp plus its web content children) rides
+    // along as evidence. Breadhelp ignores the payload; a missing
+    // reading omits the field rather than guessing one.
+    let data = match pss_bytes_for_tree_at(presence.pid, proc_root) {
+        Some(pss_bytes) => json!({ "pss_bytes": pss_bytes }),
+        None => json!({}),
+    };
+    bridge.client.command(UNLOAD_TARGET_APP, UNLOAD_VERB, data);
+    bridge.help_unload_emitted = Some((presence.pid, presence.since));
+}
+
+/// Whether `pid` under `proc_root` is a live breadhelp process.
+///
+/// The presence file can outlive a crashed process and its pid can be
+/// reused, so the kernel's own name for the process has the last word.
+fn is_live_breadhelp(pid: u32, proc_root: &Path) -> bool {
+    let comm = proc_root.join(pid.to_string()).join("comm");
+    std::fs::read_to_string(comm)
+        .map(|name| name.trim() == "breadhelp")
+        .unwrap_or(false)
+}
+
+/// PSS summed over a process and its descendants, read from /proc.
+///
+/// Parent ids come from each status file and PSS from each
+/// smaps_rollup. Entries that vanish or cannot be read mid-walk simply
+/// contribute nothing; a root with no rollup at all is unknown.
+fn pss_bytes_for_tree_at(root: u32, proc_root: &Path) -> Option<u64> {
+    let mut parents: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut pss: BTreeMap<u32, u64> = BTreeMap::new();
+    let entries = std::fs::read_dir(proc_root).ok()?;
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let dir = entry.path();
+        if let Ok(status) = std::fs::read_to_string(dir.join("status")) {
+            if let Some(ppid) = status
+                .lines()
+                .find_map(|line| line.strip_prefix("PPid:"))
+                .and_then(|value| value.trim().parse::<u32>().ok())
+            {
+                parents.insert(pid, ppid);
+            }
+        }
+        if let Ok(rollup) = std::fs::read_to_string(dir.join("smaps_rollup")) {
+            if let Some(kib) = rollup
+                .lines()
+                .find_map(|line| line.strip_prefix("Pss:"))
+                .and_then(|value| {
+                    value
+                        .trim()
+                        .trim_end_matches("kB")
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                })
+            {
+                pss.insert(pid, kib.saturating_mul(1024));
+            }
+        }
+    }
+    pss_bytes_for_tree(root, &parents, &pss)
 }
 
 /// Drain the commands that arrived and answer each one.
@@ -487,6 +611,53 @@ mod tests {
         assert!(bridge.open.is_empty());
         // A second echo finds nothing pending.
         assert_eq!(bridge.pending.confirm("mode-3", true, 1_600), None);
+    }
+
+    #[test]
+    fn live_breadhelp_and_pss_tree_read_from_a_proc_tree() {
+        // A fake /proc: breadhelp (pid 100) with two web content children
+        // and one unrelated process, each with a status and a rollup.
+        let root = std::env::temp_dir().join(format!(
+            "breadram-help-proc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        let write = |pid: u32, comm: &str, ppid: u32, pss_kib: u64| {
+            let dir = root.join(pid.to_string());
+            std::fs::create_dir_all(&dir).expect("fake proc dir");
+            std::fs::write(dir.join("comm"), format!("{comm}\n")).expect("comm");
+            std::fs::write(
+                dir.join("status"),
+                format!("Name:\t{comm}\nPPid:\t{ppid}\n"),
+            )
+            .expect("status");
+            std::fs::write(
+                dir.join("smaps_rollup"),
+                format!("Rss:             {pss_kib} kB\nPss:             {pss_kib} kB\n"),
+            )
+            .expect("rollup");
+        };
+        write(100, "breadhelp", 1, 64 * 1024);
+        write(101, "WebKitWebProcess", 100, 26 * 1024);
+        write(102, "WebKitNetworkProcess", 100, 107 * 1024);
+        write(200, "unrelated", 1, 999 * 1024);
+
+        assert!(is_live_breadhelp(100, &root));
+        assert!(
+            !is_live_breadhelp(200, &root),
+            "a reused pid is not breadhelp"
+        );
+        assert!(!is_live_breadhelp(999, &root), "a dead pid is not live");
+        assert_eq!(
+            pss_bytes_for_tree_at(100, &root),
+            Some((64 + 26 + 107) * 1024 * 1024),
+            "breadhelp plus its web children, nothing unrelated"
+        );
+        assert_eq!(pss_bytes_for_tree_at(999, &root), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

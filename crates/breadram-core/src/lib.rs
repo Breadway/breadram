@@ -21,6 +21,7 @@ pub mod control;
 pub mod coordinator;
 pub mod events;
 pub mod execution;
+pub mod help;
 pub mod inventory;
 pub mod ipc;
 pub mod jobs;
