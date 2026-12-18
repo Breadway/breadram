@@ -585,6 +585,7 @@ impl WorkloadAdapter for BreadsearchAdapter {
                 expect_body_absent: None,
                 expect_model_status: None,
                 expect_sleeping: None,
+                wait_ms: 0,
             },
         })
     }

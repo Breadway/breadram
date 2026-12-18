@@ -156,6 +156,9 @@ pub struct Confirmation {
     /// when present. Whitespace in a JSON rendering must never decide whether
     /// a sleep or a wake took effect.
     pub expect_sleeping: Option<bool>,
+    /// How long a confirmation may poll for an asynchronous provider change,
+    /// in milliseconds. Zero means one read only, the historical behavior.
+    pub wait_ms: u64,
 }
 
 impl Confirmation {
@@ -167,6 +170,7 @@ impl Confirmation {
             expect_body_absent: None,
             expect_model_status: None,
             expect_sleeping: None,
+            wait_ms: 0,
         }
     }
 
@@ -178,6 +182,7 @@ impl Confirmation {
             expect_body_absent: Some(unexpected.into()),
             expect_model_status: None,
             expect_sleeping: None,
+            wait_ms: 0,
         }
     }
 
@@ -199,6 +204,7 @@ impl Confirmation {
                 status: status.into(),
             }),
             expect_sleeping: None,
+            wait_ms: 0,
         }
     }
 
@@ -210,7 +216,15 @@ impl Confirmation {
             expect_body_absent: None,
             expect_model_status: None,
             expect_sleeping: Some(sleeping),
+            wait_ms: 0,
         }
+    }
+
+    /// Poll this confirmation for up to `wait_ms` when the first read does not
+    /// yet see an asynchronous provider transition.
+    pub fn with_wait_ms(mut self, wait_ms: u64) -> Self {
+        self.wait_ms = wait_ms;
+        self
     }
 
     /// Whether a response body confirms the effect.
@@ -366,6 +380,39 @@ pub trait WorkloadAdapter: Send + Sync {
     fn observe(&self, outcomes: &[ProbeOutcome], at_ms: u64) -> Vec<String> {
         let _ = (outcomes, at_ms);
         Vec::new()
+    }
+
+    /// Follow-up read-only probes a fresh observation enables.
+    ///
+    /// The default is empty. An adapter that needs a second read phase, such
+    /// as one that may probe per-model slots only after a fresh model listing
+    /// says which models are loaded, returns those probes here. They are
+    /// issued after [`WorkloadAdapter::observe`] has recorded the first phase
+    /// in the same poll cycle.
+    fn follow_up_probes(&self) -> Vec<ProbeRequest> {
+        Vec::new()
+    }
+
+    /// Record the answers to [`WorkloadAdapter::follow_up_probes`].
+    ///
+    /// The default records nothing, so an adapter without a second phase is
+    /// unaffected.
+    fn observe_follow_up(&self, outcomes: &[ProbeOutcome], at_ms: u64) -> Vec<String> {
+        let _ = (outcomes, at_ms);
+        Vec::new()
+    }
+
+    /// Record that an operation this adapter offered was applied successfully.
+    ///
+    /// The default ignores it. An adapter whose provider changes state
+    /// asynchronously may use this to mark the locally known outcome until a
+    /// fresh reading confirms what the provider actually reports.
+    fn note_operation_applied(
+        &self,
+        _action: ActionKind,
+        _workload: &Workload,
+        _operation: &AdapterOperation,
+    ) {
     }
 
     /// Read-only inventory of the resources this adapter manages.
@@ -782,6 +829,26 @@ impl AdapterRegistry {
             .collect()
     }
 
+    /// Every adapter's follow-up probes, de-duplicated by URL and sorted.
+    pub fn follow_up_requests(&self) -> Vec<ProbeRequest> {
+        let mut requests: Vec<ProbeRequest> = self
+            .adapters
+            .iter()
+            .flat_map(|adapter| adapter.follow_up_probes())
+            .collect();
+        requests.sort_by(|left, right| left.url.cmp(&right.url));
+        requests.dedup_by(|left, right| left.url == right.url);
+        requests
+    }
+
+    /// Offer follow-up probe answers to every adapter.
+    pub fn observe_follow_up(&self, outcomes: &[ProbeOutcome], at_ms: u64) -> Vec<String> {
+        self.adapters
+            .iter()
+            .flat_map(|adapter| adapter.observe_follow_up(outcomes, at_ms))
+            .collect()
+    }
+
     /// The best activity answer for a workload.
     ///
     /// The first adapter that actually knows something wins. An adapter that
@@ -893,7 +960,22 @@ pub fn refresh_adapters(
             result: client.probe(request),
         })
         .collect::<Vec<ProbeOutcome>>();
-    registry.observe(&outcomes, clock.monotonic_ms())
+    let mut notes = registry.observe(&outcomes, clock.monotonic_ms());
+    // A follow-up phase runs only after the first phase's observations are
+    // recorded, so per-model probes can be gated on the fresh listing rather
+    // than on stale adapter state from the previous cycle.
+    let follow_up = registry.follow_up_requests();
+    if !follow_up.is_empty() {
+        let outcomes: Vec<ProbeOutcome> = follow_up
+            .iter()
+            .map(|request| ProbeOutcome {
+                request: request.clone(),
+                result: client.probe(request),
+            })
+            .collect::<Vec<ProbeOutcome>>();
+        notes.extend(registry.observe_follow_up(&outcomes, clock.monotonic_ms()));
+    }
+    notes
 }
 
 /// Run every hook program once and record what came back.

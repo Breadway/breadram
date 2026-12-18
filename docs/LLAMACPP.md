@@ -21,13 +21,17 @@ Discovery sends `GET /health`, `GET /models`, and `GET /props`. These are on the
 upstream README's idle-timer exemption list: they do not reset the native sleep
 timer or reload a sleeping model on builds implementing that contract.
 `/v1/models` is deliberately not probed because it is not listed as exempt.
-Once a router listing reports a loaded model, discovery also sends
-`GET /slots?model=<url-encoded model id>` for that model so activity can be
-measured. The router route requires the `model` query parameter: on build
-8642541 `GET /slots` without it answers 400 `model name is missing from the
-request`, and `GET /slots?model=<unknown>` answers 400 `model '<id>' not found`.
-The slot answer is an array of slots with boolean `is_processing`; on the
-installed build 12110 it is `[{"id":0,"n_ctx":2048,"speculative":false,
+Once a router listing reports a loaded model, a second probe phase in the same
+poll cycle sends `GET /slots?model=<url-encoded model id>` for that model so
+activity can be measured. Slot probes are never issued from the previous
+cycle's model state or before the fresh listing is recorded: a model the fresh
+listing reports unloaded, loading, unloading, failed, unknown, or absent is
+treated as not loaded and receives no slot probe. The router route requires the
+`model` query parameter: on build 8642541 `GET /slots` without it answers 400
+`model name is missing from the request`, and
+`GET /slots?model=<unknown>` answers 400 `model '<id>' not found`. The slot
+answer is an array of slots with boolean `is_processing`; on the installed
+build 12110 it is `[{"id":0,"n_ctx":2048,"speculative":false,
 "is_processing":false}]`. The 8642541 library exposes the same
 `is_processing` field.
 
@@ -53,14 +57,19 @@ timestamped observation; there is no background sampling between monitor ticks.
 The router documents `POST /models/load` and `POST /models/unload`. When
 automation is enabled, the low-level adapter can construct the documented
 unload operation for one loaded router model, and daemon policy and the
-executor require confirmed idleness before sending it. If an operation is
-exercised directly in adapter conformance tests, its effect is confirmed by
-the structured predicate: the exact model id must carry the `unloaded` status
-in the same `/models` entry, so a sibling model with a shared substring cannot
-cross-confirm it. The old body-substring confirmation is not used for this.
-Loading is left to the router's own demand-driven behaviour or to an explicit
-load call. An unloaded status is a logical state, not a measurement of physical
-memory reclaimed.
+executor require confirmed idleness before sending it. A successful daemon
+unload marks that model locally unloaded and clears its slot reading and idle
+clock, so later ticks do not slot-probe it until a fresh `/models` listing shows
+it loaded again by request or external load. Because the router answers before
+the child exits asynchronously, confirmation polls `GET /models` (bounded to
+2 seconds) until the exact model id reports the `unloaded` status; it never
+uses slot probes for confirmation. If an operation is exercised directly in
+adapter conformance tests, its effect is confirmed by the structured predicate:
+the exact model id must carry the `unloaded` status in the same `/models`
+entry, so a sibling model with a shared substring cannot cross-confirm it. The
+old body-substring confirmation is not used for this. Loading is left to the
+router's own demand-driven behaviour or to an explicit load call. An unloaded
+status is a logical state, not a measurement of physical memory reclaimed.
 
 Single-model deployments document automatic `--sleep-idle-seconds`, not an
 immediate manual sleep API. This adapter observes native sleep without changing
