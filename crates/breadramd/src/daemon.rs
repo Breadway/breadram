@@ -1450,8 +1450,28 @@ fn observe(
     // Fold this pass's activity readings into the debounced hints, then build the
     // one activity view the plan and the status both reason about. Promotion is
     // immediate; demotion waits for MIN_IDLE_MS of stable absence.
-    let raw_activity = registry.activity_source(&inventory.workloads);
     let now_ms = clock.monotonic_ms();
+    // Forward gateway lease activity to the adapters that own a routed
+    // workload, so an adapter whose provider cannot prove idleness itself
+    // (vLLM) gates its sleep on the same leases the planner sees. Only
+    // routed scopes are forwarded: for any other workload the gateway
+    // knows nothing, and forwarding that absence would fabricate idle
+    // evidence in an adapter that treats the notes as tracking.
+    for workload in &inventory.workloads {
+        let routed = config
+            .gateway
+            .routes
+            .iter()
+            .any(|route| route.workload_scope == workload.id.scope);
+        if routed {
+            let active = observation
+                .gateway_active
+                .iter()
+                .any(|scope| scope == &workload.id.scope);
+            registry.note_external_activity(workload, active, now_ms);
+        }
+    }
+    let raw_activity = registry.activity_source(&inventory.workloads);
     for workload in &inventory.workloads {
         // A gateway lease is active evidence on its own: a request in flight
         // must not be unloaded, even when the provider has not answered yet.

@@ -584,6 +584,7 @@ impl WorkloadAdapter for BreadsearchAdapter {
                 expect_body_contains: Some("\"model_ready\":false".to_string()),
                 expect_body_absent: None,
                 expect_model_status: None,
+                expect_sleeping: None,
             },
         })
     }

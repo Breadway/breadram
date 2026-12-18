@@ -55,6 +55,7 @@ pub use probe::{
     Sleeper, Transport, TransportError,
 };
 pub use refresh_adapters as refresh;
+pub use vllm::{RestoreState, RestoreStep, VllmAdapter};
 
 use crate::config::{ActionKind, Config, HookSpec, ProviderKind};
 use crate::inventory::{Workload, WorkloadId};
@@ -151,6 +152,10 @@ pub struct Confirmation {
     /// A structured model id plus status check, preferred over the substring
     /// checks when present.
     pub expect_model_status: Option<ModelStatusCheck>,
+    /// A structured `is_sleeping` check, preferred over the substring checks
+    /// when present. Whitespace in a JSON rendering must never decide whether
+    /// a sleep or a wake took effect.
+    pub expect_sleeping: Option<bool>,
 }
 
 impl Confirmation {
@@ -161,6 +166,7 @@ impl Confirmation {
             expect_body_contains: Some(expected.into()),
             expect_body_absent: None,
             expect_model_status: None,
+            expect_sleeping: None,
         }
     }
 
@@ -171,6 +177,7 @@ impl Confirmation {
             expect_body_contains: None,
             expect_body_absent: Some(unexpected.into()),
             expect_model_status: None,
+            expect_sleeping: None,
         }
     }
 
@@ -191,6 +198,18 @@ impl Confirmation {
                 id: id.into(),
                 status: status.into(),
             }),
+            expect_sleeping: None,
+        }
+    }
+
+    /// A confirmation that a sleep-state endpoint reports exactly `sleeping`.
+    pub fn sleeping(request: ProbeRequest, sleeping: bool) -> Self {
+        Self {
+            request,
+            expect_body_contains: None,
+            expect_body_absent: None,
+            expect_model_status: None,
+            expect_sleeping: Some(sleeping),
         }
     }
 
@@ -199,6 +218,12 @@ impl Confirmation {
     /// An unverifiable confirmation, one that checks nothing, is never a
     /// success. A structured check is used in preference to the substrings.
     pub fn confirms(&self, body: &str) -> bool {
+        if let Some(sleeping) = self.expect_sleeping {
+            return serde_json::from_str::<SleepingBody>(body)
+                .ok()
+                .and_then(|parsed| parsed.is_sleeping)
+                == Some(sleeping);
+        }
         if let Some(check) = &self.expect_model_status {
             return model_status_matches(body, check);
         }
@@ -214,6 +239,13 @@ impl Confirmation {
             }
         }
     }
+}
+
+/// The sleep-state answer a structured sleeping confirmation reads.
+#[derive(serde::Deserialize)]
+struct SleepingBody {
+    #[serde(default)]
+    is_sleeping: Option<bool>,
 }
 
 /// Whether the listing names `check.id` and gives it exactly `check.status`.
@@ -360,6 +392,41 @@ pub trait WorkloadAdapter: Send + Sync {
     /// The operation for an action, if this adapter supports one.
     fn operation(&self, _action: ActionKind, _workload: &Workload) -> Option<AdapterOperation> {
         None
+    }
+
+    /// Record activity observed outside this adapter, such as a gateway
+    /// lease for the same workload.
+    ///
+    /// The default ignores it. An adapter whose provider cannot prove
+    /// idleness itself may use it as its lease evidence, so a request in
+    /// flight through the gateway blocks a release here as well as in the
+    /// planner. Absence of a note is never idleness: only an explicit note
+    /// for this workload counts, and a note that a lease ended starts the
+    /// idle period from that moment.
+    fn note_external_activity(&self, _workload: &Workload, _active: bool, _at_ms: u64) {}
+
+    /// The ordered operations that wake and restore this workload after a
+    /// sleep, if this adapter has one.
+    ///
+    /// The default is empty, so undo stays unsupported for adapters without
+    /// a verified wake. A multi-step wake must be reported through
+    /// [`WorkloadAdapter::note_wake_step`] as it runs and must not count as
+    /// verified until [`WorkloadAdapter::wake_verified`] says so: finishing
+    /// the requests is not the same as restoring the weights.
+    fn wake_operations(&self, _workload: &Workload) -> Vec<AdapterOperation> {
+        Vec::new()
+    }
+
+    /// Record the outcome of one wake step, by position in
+    /// [`WorkloadAdapter::wake_operations`].
+    fn note_wake_step(&self, _index: usize, _success: bool) {}
+
+    /// Whether this workload is verified serving again after a wake.
+    ///
+    /// The default is `false`, so an adapter with no verification of its own
+    /// can never have an omitted wake read as a successful one.
+    fn wake_verified(&self, _workload: &Workload) -> bool {
+        false
     }
 
     /// The validated hook spec, when this adapter runs a hook program.
@@ -556,12 +623,38 @@ impl AdapterRegistry {
                     }
                 }
                 ProviderKind::Vllm => {
-                    registry.register(Box::new(vllm::VllmAdapter::new(
-                        provider.name.clone(),
-                        provider.url.clone(),
-                        scope.to_string(),
-                    )));
-                    notes.push(format!("provider {}: vLLM controls unavailable pending coordinated restore and real inference verification", provider.name));
+                    let mut observation = vec![
+                        AdapterCapability::Discovery,
+                        AdapterCapability::Activity,
+                    ];
+                    if provider.allow_automation {
+                        // Sleep is only offered with the wake that restores
+                        // it: a level 2 sleep without a verified wake path
+                        // would strand the backend, so the two capabilities
+                        // are granted together or not at all.
+                        observation.push(AdapterCapability::SleepModel);
+                        observation.push(AdapterCapability::WakeModel);
+                    }
+                    let capabilities = AdapterCapabilities::configured(&observation);
+                    registry.register(Box::new(
+                        vllm::VllmAdapter::new(
+                            provider.name.clone(),
+                            provider.url.clone(),
+                            scope.to_string(),
+                        )
+                        .with_capabilities(capabilities),
+                    ));
+                    if provider.allow_automation {
+                        notes.push(format!(
+                            "provider {} may put its vLLM backend to level 2 sleep when lease evidence proves it idle, and wake it through the ordered restore; the server must already run with sleep mode and the development administration endpoints enabled by its operator, which breadram never enables or exposes",
+                            provider.name
+                        ));
+                    } else {
+                        notes.push(format!(
+                            "provider {} is observation only: automation is off, so no vLLM sleep or wake is offered",
+                            provider.name
+                        ));
+                    }
                 }
                 ProviderKind::Breadsearch => {
                     match socket_path_for_endpoint(&provider.url) {
@@ -601,10 +694,6 @@ impl AdapterRegistry {
                         )),
                     }
                 }
-                other => notes.push(format!(
-                    "provider {} speaks {other:?}, which this build has no adapter for yet",
-                    provider.name
-                )),
             }
         }
         (registry, notes)
@@ -739,6 +828,18 @@ impl AdapterRegistry {
             .iter()
             .flat_map(|adapter| adapter.refresh_socket(runner, at_ms))
             .collect()
+    }
+
+    /// Forward activity observed outside the adapters, such as gateway
+    /// leases, to the adapters that own this workload.
+    ///
+    /// Callers must only forward workloads the outside source actually
+    /// tracks. Forwarding every workload would turn "not tracked" into
+    /// fabricated idleness in adapters that use the notes as lease evidence.
+    pub fn note_external_activity(&self, workload: &Workload, active: bool, at_ms: u64) {
+        for adapter in self.owners(workload) {
+            adapter.note_external_activity(workload, active, at_ms);
+        }
     }
 
     /// An activity source the policy core can consume.
@@ -961,12 +1062,16 @@ allow_automation = true
         assert_eq!(registry.names(), vec!["ollama", "vllm"]);
         assert_eq!(notes.len(), 2, "{notes:?}");
         assert!(notes.iter().any(|note| note.contains("no workload scope")));
-        assert!(notes
-            .iter()
-            .any(|note| note.contains("vLLM controls unavailable")));
-        assert!(!registry.owners(&workload("unit:vllm.service"))[0]
+        assert!(notes.iter().any(|note| note.contains("level 2 sleep")));
+        // Automation was set, so sleep and its wake are granted together: a
+        // level 2 sleep must never be offered without the restore path.
+        let vllm = registry.owners(&workload("unit:vllm.service"));
+        assert!(vllm[0]
             .capabilities()
             .supports(AdapterCapability::SleepModel));
+        assert!(vllm[0]
+            .capabilities()
+            .supports(AdapterCapability::WakeModel));
 
         // With a scope, the adapter owns that workload and reports its endpoint.
         let owners = registry.owners(&workload("unit:ollama.service"));

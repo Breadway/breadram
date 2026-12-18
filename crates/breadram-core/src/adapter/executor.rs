@@ -790,6 +790,96 @@ impl Executor for AdapterExecutor<'_> {
                     .unwrap_or_else(|| workload.id.scope.clone())
             )));
         }
+        // A provider with an ordered wake (a vLLM level 2 sleep restoring
+        // on every worker) is undone by running that whole sequence and
+        // verifying it. Finishing the requests is not enough: undo only
+        // succeeds when the adapter itself reports the backend verified
+        // serving again, so an incomplete wake is a failure here rather
+        // than a restoration nobody checked.
+        let mut wake_seen = false;
+        for adapter in &owners {
+            if !adapter
+                .capabilities()
+                .supports(AdapterCapability::WakeModel)
+            {
+                continue;
+            }
+            let steps = adapter.wake_operations(workload);
+            if steps.is_empty() {
+                continue;
+            }
+            wake_seen = true;
+            for (index, step) in steps.iter().enumerate() {
+                if let Err(refusal) = self.check_url(&step.request.url) {
+                    adapter.note_wake_step(index, false);
+                    return Err(ExecutorError::Denied(refusal.reason().to_string()));
+                }
+                match self
+                    .operations
+                    .send_operation(&step.request, self.operation_timeout_ms)
+                {
+                    Ok(response) if (200..300).contains(&response.status) => {
+                        adapter.note_wake_step(index, true);
+                    }
+                    Ok(response) => {
+                        adapter.note_wake_step(index, false);
+                        return Err(ExecutorError::Denied(format!(
+                            "provider {} answered {} to wake step {}: {}",
+                            adapter.name(),
+                            response.status,
+                            index + 1,
+                            excerpt(&response.body)
+                        )));
+                    }
+                    Err(TransportError::Timeout(ms)) => {
+                        adapter.note_wake_step(index, false);
+                        return Err(ExecutorError::Timeout(format!(
+                            "the provider did not answer wake step {} within {ms} ms",
+                            index + 1
+                        )));
+                    }
+                    Err(TransportError::Failure(message)) => {
+                        adapter.note_wake_step(index, false);
+                        return Err(ExecutorError::Disconnected(message));
+                    }
+                }
+            }
+            let Some(final_step) = steps.last() else {
+                continue;
+            };
+            let probe = ProbeClient::new(
+                self.transport,
+                self.sleeper,
+                self.clock,
+                self.circuit,
+                self.registry.endpoints(),
+            );
+            let result = probe.probe(&final_step.confirmation.request);
+            self.record(&final_step.confirmation.request, result.clone());
+            return match result {
+                Ok(response)
+                    if final_step.confirmation.confirms(&response.body)
+                        && adapter.wake_verified(workload) =>
+                {
+                    Ok(())
+                }
+                Ok(response) => Err(ExecutorError::Failed(format!(
+                    "provider {} finished its wake steps but the backend is not verified serving: {}",
+                    adapter.name(),
+                    unconfirmed(&final_step.confirmation, &response.body)
+                ))),
+                Err(error) => Err(ExecutorError::Failed(format!(
+                    "the wake for provider {} could not be verified: {error}",
+                    adapter.name()
+                ))),
+            };
+        }
+        if wake_seen {
+            return Err(ExecutorError::Unsupported(
+                "a wake was offered but could not be verified, so there is nothing to undo through"
+                    .to_string(),
+            ));
+        }
         Err(ExecutorError::Unsupported(
             "this executor cannot undo that action".to_string(),
         ))
@@ -867,6 +957,11 @@ fn operation_note(
 
 /// Why a response body does not confirm the effect.
 fn unconfirmed(confirmation: &super::Confirmation, body: &str) -> String {
+    if let Some(sleeping) = confirmation.expect_sleeping {
+        return format!(
+            "the provider does not report is_sleeping={sleeping}, so the effect is not visible yet"
+        );
+    }
     if let Some(check) = &confirmation.expect_model_status {
         return format!(
             "the provider does not report model {} with status {}, so the effect is not visible yet",
@@ -1671,6 +1766,101 @@ mod tests {
         assert_eq!(
             *hooks.calls.lock().expect("not poisoned"),
             vec![HookVerb::Status, HookVerb::Wake]
+        );
+    }
+
+    #[test]
+    fn a_vllm_sleep_applies_confirms_and_wakes_through_undo() {
+        use crate::adapter::{VllmAdapter, WorkloadAdapter};
+        use crate::serving::lease::RequestMeta;
+
+        const VLLM_ENDPOINT: &str = "http://127.0.0.1:8000";
+        const VLLM_SCOPE: &str = "unit:vllm.service";
+        let vllm = VllmAdapter::new("vllm", VLLM_ENDPOINT, VLLM_SCOPE).with_capabilities(
+            AdapterCapabilities::configured(&[
+                AdapterCapability::Discovery,
+                AdapterCapability::Activity,
+                AdapterCapability::SleepModel,
+                AdapterCapability::WakeModel,
+            ]),
+        );
+        // Lease evidence first, drained at t=0, so the fixed clock at
+        // 60_000 ms is past the idle minimum when the executor asks.
+        let admission = vllm.admit(RequestMeta::new("client"), 0);
+        vllm.finish(admission.lease(), 0);
+        vllm.observe(
+            &[ProbeOutcome {
+                request: ProbeRequest::get(format!("{VLLM_ENDPOINT}/is_sleeping")),
+                result: Ok(Response::new(200, r#"{"is_sleeping": false}"#)),
+            }],
+            1_000,
+        );
+        let mut registry = AdapterRegistry::new();
+        registry.register(Box::new(vllm));
+        let workloads = [Workload {
+            id: WorkloadId {
+                scope: VLLM_SCOPE.to_string(),
+                generation: 1,
+            },
+            name: "vllm.service".to_string(),
+            pids: vec![100],
+            accounting: MemoryAccounting::Cgroup {
+                current_bytes: Some(1024),
+            },
+            control: ControlLevel::Eligible,
+            limit_bytes: None,
+            ancestor_bytes: None,
+        }];
+        let sleep_request = ActionRequest::new(
+            workloads[0].id.clone(),
+            ActionKind::SleepModel,
+            "testing",
+            60_000,
+        );
+        // Confirm reads asleep after the sleep; the wake verifies awake.
+        let probes = ScriptedTransport::new()
+            .push(Ok(Response::new(200, r#"{"is_sleeping": true}"#)))
+            .push(Ok(Response::new(200, r#"{"is_sleeping": false}"#)));
+        let operations = ScriptedTransport::new()
+            .push_operation(Ok(Response::new(200, "{}")))
+            .push_operation(Ok(Response::new(200, "{}")))
+            .push_operation(Ok(Response::new(200, "{}")))
+            .push_operation(Ok(Response::new(200, "{}")));
+        let executor = AdapterExecutor::new(
+            &registry,
+            &workloads,
+            &probes,
+            &operations,
+            &NoSleep,
+            &FixedClock(60_000),
+        );
+        executor
+            .apply(&sleep_request)
+            .expect("the level 2 sleep is sent");
+        assert_eq!(
+            operations.operations()[0].url,
+            format!("{VLLM_ENDPOINT}/sleep?level=2")
+        );
+        assert!(
+            matches!(executor.confirm(&sleep_request), Confirmation::Confirmed),
+            "the fresh sleep-state reading confirms the sleep"
+        );
+        executor
+            .undo(&sleep_request)
+            .expect("the ordered wake restores and verifies the backend");
+        let sent: Vec<String> = operations
+            .operations()
+            .iter()
+            .map(|operation| operation.url.clone())
+            .collect();
+        assert_eq!(
+            sent,
+            vec![
+                format!("{VLLM_ENDPOINT}/sleep?level=2"),
+                format!("{VLLM_ENDPOINT}/wake_up?tags=weights"),
+                format!("{VLLM_ENDPOINT}/collective_rpc"),
+                format!("{VLLM_ENDPOINT}/wake_up?tags=kv_cache"),
+            ]
         );
     }
 
