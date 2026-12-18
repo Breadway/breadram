@@ -35,6 +35,11 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    breadramd::breadbug::enable(
+        "ram",
+        breadramd::breadbug::normal_options(env!("CARGO_PKG_VERSION")),
+        "BREADRAMD_TEST_PANIC_AFTER_TICKS",
+    );
     let args = Args::parse();
 
     let config = match resolve_config(&args) {

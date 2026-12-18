@@ -85,7 +85,7 @@ impl Bridge {
     /// restarting.
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
-        Self::from_client(BreadClient::connect(APP_ID))
+        Self::from_client(BreadClient::connect_without_bug_reporting(APP_ID))
     }
 
     fn from_client(client: BreadClient) -> Self {
@@ -517,7 +517,7 @@ mod tests {
     fn harness() -> Bridge {
         // connect() does not open a socket. subscribe() starts a thread that
         // backs off while breadd is absent, which is the degradation path.
-        Bridge::from_client(BreadClient::connect("ram"))
+        Bridge::from_client(BreadClient::connect_without_bug_reporting("ram"))
     }
 
     #[test]
