@@ -51,6 +51,6 @@ pub use lifecycle::{
     TrackingCompleteness, TransitionError, WakeHealth, WakeRequest, DEFAULT_RETRY_AFTER_MS,
 };
 pub use server::{
-    GatewayServer, Route, ServerConfig, WakeSpec, DIAL_TIMEOUT, HEAD_TIMEOUT, MAX_BODY_BYTES,
-    MAX_HEAD_BYTES, RESPONSE_HEAD_TIMEOUT, WAKE_POLL_INTERVAL,
+    GatewayServer, Route, ServerConfig, WakeProtocol, WakeSpec, DIAL_TIMEOUT, HEAD_TIMEOUT,
+    MAX_BODY_BYTES, MAX_HEAD_BYTES, RESPONSE_HEAD_TIMEOUT, WAKE_POLL_INTERVAL,
 };

@@ -19,11 +19,25 @@ non-loopback plaintext endpoint) and treat dev mode as an operator decision
 for that deployment only. A server without sleep mode answers the probes
 with 404, and the adapter then observes nothing and offers no control.
 
-No vLLM version or accelerator backend has been tested against a real
-deployment from this host. The endpoint shapes, levels, and restore order
-below follow the upstream sleep-mode documentation read for this card; a
-real deployment, its measured host and device effects, and a worker failure
-on real hardware remain required verification, named under Blockers.
+No sleep-capable vLLM deployment has been tested against a real host yet. The
+endpoint shapes, levels, and restore order below follow the upstream sleep-mode
+documentation; the live serving and sleep-availability checks are recorded in
+the tested matrix below and the remaining sleep/wake verification is named under
+Blockers.
+
+## Tested matrix
+
+The matrix records live deployment checks by server build version and
+accelerator backend, not by install date.
+
+| Build | Accelerator / backend | Serving | Sleep mode |
+| --- | --- | --- | --- |
+| vLLM 0.21.1.dev18+g8df6feb7d (`intel/vllm:latest`, torch 2.11.0+xpu) | Intel Arc A380 on i915 (XPU) | Works without sleep mode with `--attention-backend TRITON_ATTN` and `VLLM_XPU_USE_SAMPLER_KERNEL=0`: `GET /health` answered 200 and a real `POST /v1/chat/completions` answered 200. Default attention failed on DG2 with "Only XE2/XE3 cutlass kernel is supported currently." and the default sampler failed with "Required aspect fp64 is not supported on the device." | Unsupported by this build: upstream `is_sleep_mode_available` returns true only for CUDA or ROCm, startup with `--enable-sleep-mode` fails validation with "Sleep mode is not supported on current platform.", and `POST /sleep?level=2` answered 500 with "cumem allocator is not available". `GET /is_sleeping` answered 200 with `{"is_sleeping":false}`. |
+
+This tested XPU build is therefore a serving target, not a real sleep/wake
+target: it cannot exercise level 2 sleep. A sleep-capable CUDA or ROCm
+deployment is still required to verify real sleep and wake, its measured host
+and device effects, and a real worker failure.
 
 ## Sleep levels and what each costs
 
@@ -37,10 +51,11 @@ it under host pressure would spend the resource being relieved. This
 adapter drives level 2 only, and claims no memory delta for it: neither
 figure is readable from the endpoints above, so the operation reports the
 expected host and device deltas as unknown and the coordinator records the
-effect as unmeasured rather than inventing a number. The planner likewise
-refuses host-positive actions under host pressure, so level 2 sleep is a
-device-relief operation reached through an explicit action, not something
-host pressure alone will plan.
+effect as unmeasured rather than inventing a number. The planner models
+provider sleep with a negative device delta and accepts it as relief under
+device pressure, while host pressure still refuses any action expected to
+raise host memory. Device pressure comes from readable device usage and total
+evidence; unknown device evidence is never pressure and never relief.
 
 ## Observation and activity
 
@@ -88,10 +103,13 @@ weights; the sequence restarts from step 1 on the next attempt. Until step
 inference to the backend, and an undo whose sequence finishes without that
 verification is reported as a failure, never as a restored backend. The
 gateway's own lifecycle enforces the same rule for routed backends (only a
-verified healthy wake returns a backend to serving); its request-path wake
-is the router-shaped load call and is not yet wired to this three-step
-sequence, so a vLLM backend behind the gateway needs the direct path above
-until that shape lands.
+verified healthy wake returns a backend to serving). Its request-path wake
+speaks this ordered sequence when the route sets `wake_model` together with
+`wake_protocol = "vllm"`: the three steps above in order, then `GET
+/is_sleeping` until it reports false inside the lifecycle wake timeout, with a
+failure at any step aborting and naming that step. Startup reconciliation asks
+`is_sleeping` for that protocol as well. Routes that leave `wake_protocol` at
+its default `router` keep the load-path and model-listing semantics.
 
 ## Tests
 
@@ -107,11 +125,12 @@ verification read.
 
 ## Blockers
 
-- No real vLLM deployment has been run for this card: exact tested
-  versions, deployment modes, and accelerator backends are unverified, as
-  are the measured host and device effects of either level and a worker
-  failure on real tensor-parallel hardware. Those remain release blockers
-  for advertising vLLM sleep support beyond the scripted contract.
-- The daemon gateway's request-path wake does not yet speak the vLLM wake
-  sequence, and the host-pressure planner does not plan device-relief
-  sleep. Both are named here rather than worked around in the adapter.
+- No sleep-capable vLLM deployment has been run for this card: the tested
+  vLLM 0.21.1.dev18+g8df6feb7d XPU build on Intel Arc A380 cannot enable sleep
+  mode, so real sleep and wake, measured host and device effects, and a worker
+  failure on real tensor-parallel hardware remain unverified. Those remain
+  release blockers for advertising vLLM sleep support beyond the scripted
+  contract.
+- The gateway request-path wake now speaks the ordered vLLM sequence for
+  `wake_protocol = "vllm"`, and the planner accepts device-relief sleep under
+  device pressure while keeping host-pressure refusal unchanged.

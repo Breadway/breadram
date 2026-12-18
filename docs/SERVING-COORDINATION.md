@@ -207,13 +207,18 @@ for a backend whose provider API is unknown.
 
 A `WakeThenRetry` outcome begins the wake in the lifecycle and spawns the
 provider call, so the client is answered immediately and the serving state is
-resolved in the background. A route with a `wake_model` performs a
-router-shaped wake: `POST` the load path with that model id, then poll the
-listing path until the exact model id carries the `loaded` status, never a
-substring match across entries. The lifecycle's own `wake_timeout_ms` bounds
-the whole thing; a wake that times out returns the backend to a state a later
-request can wake from, and once `max_wake_attempts` is spent the backend is
-failed and arrivals are refused with the reason rather than retried forever.
+resolved in the background. A route with a `wake_model` performs a provider
+wake: by default (`wake_protocol = "router"`) it `POST`s the load path with
+that model id, then polls the listing path until the exact model id carries
+the `loaded` status, never a substring match across entries. With
+`wake_protocol = "vllm"` it drives the shared ordered level 2 sequence:
+`POST /wake_up?tags=weights`, `POST /collective_rpc` with
+`{"method":"reload_weights"}`, `POST /wake_up?tags=kv_cache`, then polls
+`GET /is_sleeping` until it reports false. A failure at any step aborts and
+names the step. The lifecycle's own `wake_timeout_ms` bounds the whole thing; a
+wake that times out returns the backend to a state a later request can wake
+from, and once `max_wake_attempts` is spent the backend is failed and arrivals
+are refused with the reason rather than retried forever.
 
 Routing wakes from a confirmed sleep **and** from an unverified backend. The
 second case matters: a failed wake leaves the backend unverified, and without
@@ -248,5 +253,8 @@ pointing it at the backend directly, for both plain and streamed responses.
 `wake_model` opts the route into a request-path wake against that model id,
 using the router's `POST /models/load` and `/models` listing by default;
 `wake_load_path` and `wake_health_path` override those for another shape.
-Without `wake_model` arrivals at a sleeping backend still get the retry hint
-and the wake timeout still applies, but no provider call is made.
+`wake_protocol` selects the wake sequence and defaults to `router`; set
+`wake_protocol = "vllm"` for the ordered vLLM wake and `is_sleeping`
+verification, which ignores the router path overrides. Without `wake_model`
+arrivals at a sleeping backend still get the retry hint and the wake timeout
+still applies, but no provider call is made.
