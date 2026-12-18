@@ -1,0 +1,27 @@
+name: CPU checks
+
+# GitHub-hosted edition of the former Forgejo check (INFRA-327): same
+# ci/check.sh verification (fmt, clippy, build, test, all --locked),
+# on ubuntu-latest with the same Rust toolchain as the hestia host.
+on:
+  push:
+    branches: ['main', 'feature/**', 'fix/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Locked CPU verification
+        run: bash ci/check.sh
