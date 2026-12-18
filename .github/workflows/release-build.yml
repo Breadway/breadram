@@ -8,7 +8,6 @@ name: release build
 on:
   push:
     tags: ["v*", "!v*-rc.*"]
-    branches: ['feature/infra-327-release-builds']
   workflow_dispatch:
     inputs:
       version:
