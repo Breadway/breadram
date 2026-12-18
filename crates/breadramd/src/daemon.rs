@@ -16,7 +16,9 @@ use breadram_core::adapter::{
     AdapterExecutor, AdapterRegistry, CircuitConfig, HttpTransport, ProcessHookRunner, Sleeper,
     UnixSocketRunner,
 };
-use breadram_core::config::{validate, ActionKind, Config, GatewayTracking, HintState, Priority};
+use breadram_core::config::{
+    validate, ActionKind, Config, GatewayTracking, GatewayWakeProtocol, HintState, Priority,
+};
 use breadram_core::control::{discover_targets, ControlExecutor, ControlTargets, ProcessRunner};
 use breadram_core::coordinator::{
     ActionId, ActionJournal, ActionState, Cancellation, ChainedExecutor, Coordinator, Executor,
@@ -38,12 +40,12 @@ use breadram_core::jobs::{
 };
 use breadram_core::policy::{
     explain_priority, plan as plan_actions, serves_protected, ActionOutcome, ActionRecord,
-    ActivityEvidence, ActivitySource, DebouncedActivity, Plan, PlanChannel, PlannerInput,
-    PolicyHistory, PressureState, StallWatch, StateMachine, MIN_IDLE_MS,
+    ActivityEvidence, ActivitySource, DebouncedActivity, DevicePressure, Plan, PlanChannel,
+    PlannerInput, PolicyHistory, PressureState, StallWatch, StateMachine, MIN_IDLE_MS,
 };
 use breadram_core::serving::{
     GatewayServer, Route as GatewayRoute, ServerConfig as GatewayConfig, TrackingCompleteness,
-    WakeSpec as GatewayWakeSpec,
+    WakeProtocol as GatewayWakeProtocolSpec, WakeSpec as GatewayWakeSpec,
 };
 use breadram_core::telemetry::snapshot::MemorySnapshot;
 use breadram_core::telemetry::{
@@ -598,6 +600,10 @@ async fn spawn_gateway(state: Arc<SharedState>) -> Result<(), DaemonError> {
                     .wake_health_path
                     .clone()
                     .unwrap_or_else(|| DEFAULT_WAKE_HEALTH_PATH.to_string()),
+                protocol: match route.wake_protocol {
+                    GatewayWakeProtocol::Router => GatewayWakeProtocolSpec::Router,
+                    GatewayWakeProtocol::Vllm => GatewayWakeProtocolSpec::Vllm,
+                },
             }),
         })
         .collect();
@@ -1444,6 +1450,42 @@ fn policy_history(config: &Config) -> PolicyHistory {
     )
 }
 
+/// Device memory pressure from the diagnostics and provider evidence.
+///
+/// The GTT counter is the whole-device reading, so when it is present it
+/// decides both healthy and pressured. When only the total is known, the
+/// provider inventory can still prove pressure if the reported holdings alone
+/// fill the threshold; a partial inventory never proves healthy, and a missing
+/// total stays unknown.
+fn device_pressure_evidence(
+    gtt: &GttMemory,
+    registry: &AdapterRegistry,
+    config: &Config,
+) -> DevicePressure {
+    let threshold = config.pressure.critical_available_fraction;
+    if let Some(used) = gtt.used_bytes() {
+        return DevicePressure::from_usage(Some(used), gtt.total_bytes(), threshold);
+    }
+    let Some(total) = gtt.total_bytes().filter(|total| *total > 0) else {
+        return DevicePressure::Unknown;
+    };
+    let mut reported: Option<u64> = None;
+    for resource in registry.inventory() {
+        if let Some(bytes) = resource.device_ram_bytes {
+            reported = Some(reported.unwrap_or(0).saturating_add(bytes));
+        }
+    }
+    match reported {
+        Some(used)
+            if DevicePressure::from_usage(Some(used), Some(total), threshold)
+                == DevicePressure::Pressured =>
+        {
+            DevicePressure::Pressured
+        }
+        _ => DevicePressure::Unknown,
+    }
+}
+
 /// Collect one complete observation and run the policy over it.
 /// One observation's inputs that are not the policy state itself.
 struct Observation<'a> {
@@ -1548,10 +1590,12 @@ fn observe(
         // worse than an honest healthy reading.
         None => PressureState::Healthy,
     };
+    let device_pressure = device_pressure_evidence(&gtt, registry, config);
     let plan = snapshot.as_ref().map(|snapshot| {
         plan_actions(
             PlannerInput {
                 state: pressure,
+                device_pressure,
                 snapshot,
                 workloads: &inventory.workloads,
                 config,
@@ -3567,6 +3611,7 @@ mod tests {
                 kind: ActionKind::CgroupSoftLimit,
                 reason: "the workload is over its budget".to_string(),
                 expected_host_ram_delta: -(2 * GIB as i64),
+                expected_device_ram_delta: 0,
                 requires_confirmed_idle: false,
                 ancestor_bytes: None,
             }],
@@ -3811,6 +3856,40 @@ mod tests {
         let (staged, deferred) = defer_unbaselined_limits(&plan(), &watch, &readable);
         assert_eq!(deferred, 0);
         assert_eq!(staged.actions.len(), 1);
+    }
+
+    #[test]
+    fn device_pressure_evidence_from_gtt_and_provider_inventory() {
+        let config = Config::default();
+        let registry = AdapterRegistry::new();
+        let pressured = GttMemory {
+            devices: vec![breadram_core::telemetry::GttDevice {
+                card: "card0".to_string(),
+                used_bytes: Some(96),
+                total_bytes: Some(100),
+            }],
+            drm_readable: true,
+        };
+        assert_eq!(
+            device_pressure_evidence(&pressured, &registry, &config),
+            DevicePressure::Pressured
+        );
+        let healthy = GttMemory {
+            devices: vec![breadram_core::telemetry::GttDevice {
+                card: "card0".to_string(),
+                used_bytes: Some(50),
+                total_bytes: Some(100),
+            }],
+            drm_readable: true,
+        };
+        assert_eq!(
+            device_pressure_evidence(&healthy, &registry, &config),
+            DevicePressure::Healthy
+        );
+        assert_eq!(
+            device_pressure_evidence(&GttMemory::default(), &registry, &config),
+            DevicePressure::Unknown
+        );
     }
 
     #[test]

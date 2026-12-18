@@ -528,10 +528,11 @@ fn human_plan(plan: &PlanPayload) -> String {
     }
     for action in &plan.actions {
         lines.push(format!(
-            "action:     {} on {} (expected host change: {})",
+            "action:     {} on {} (expected host change: {}, device change: {})",
             action_name(action.kind),
             action.target,
-            human_delta(action.expected_host_ram_delta)
+            human_delta(action.expected_host_ram_delta),
+            human_delta(action.expected_device_ram_delta)
         ));
         if action.requires_confirmed_idle {
             lines.push("            requires confirmed idleness".to_string());
@@ -603,10 +604,11 @@ fn human_actions(payload: &ActionsPayload) -> String {
     }
     for action in &payload.plan.actions {
         lines.push(format!(
-            "planned:    {} on {} for {}",
+            "planned:    {} on {} for host {}, device {}",
             action_name(action.kind),
             action.target,
-            human_delta(action.expected_host_ram_delta)
+            human_delta(action.expected_host_ram_delta),
+            human_delta(action.expected_device_ram_delta)
         ));
     }
     for record in &payload.history {

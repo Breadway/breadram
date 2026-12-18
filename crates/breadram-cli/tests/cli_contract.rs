@@ -265,6 +265,7 @@ fn plan() -> PlanPayload {
             kind: ActionKind::CgroupSoftLimit,
             reason: "the unit holds more than its budget".to_string(),
             expected_host_ram_delta: -2 * 1024 * 1024 * 1024,
+            expected_device_ram_delta: 0,
             requires_confirmed_idle: false,
         }],
         explanation: vec!["unit:ollama.service: soft limit would be lowered".to_string()],

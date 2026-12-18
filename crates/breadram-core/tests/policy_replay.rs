@@ -10,8 +10,8 @@ use breadram_core::config::{
 };
 use breadram_core::inventory::{Workload, WorkloadId};
 use breadram_core::policy::{
-    plan, ActionOutcome, ActionRecord, ActivityEvidence, ActivitySource, Plan, PlanChannel,
-    PlannerInput, PolicyHistory, PressureState, StateMachine,
+    plan, ActionOutcome, ActionRecord, ActivityEvidence, ActivitySource, DevicePressure, Plan,
+    PlanChannel, PlannerInput, PolicyHistory, PressureState, StateMachine,
 };
 mod support;
 
@@ -97,6 +97,7 @@ impl Harness {
         plan(
             PlannerInput {
                 state,
+                device_pressure: DevicePressure::Unknown,
                 snapshot: &observation,
                 workloads: &self.workloads,
                 config: &self.config,

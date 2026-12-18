@@ -44,6 +44,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 
+use crate::adapter::vllm::{self, IS_SLEEPING_PATH};
 use crate::inventory::WorkloadId;
 use crate::policy::activity::{ActivityEvidence, ActivitySource};
 
@@ -89,21 +90,33 @@ pub struct Route {
     pub wake: Option<WakeSpec>,
 }
 
+/// Which ordered wake protocol a route speaks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WakeProtocol {
+    /// Router-shaped load call followed by a model listing check.
+    #[default]
+    Router,
+    /// The vLLM level 2 ordered restore, then `is_sleeping` verification.
+    Vllm,
+}
+
 /// How the server wakes one backend on the request path.
 ///
-/// Router-shaped on purpose: the load call names a model id, and health is the
-/// same structured id-plus-status listing the adapter confirms against. Other
-/// shapes have no wake configured, and their arrivals keep the retry hint
-/// without a wake anyone could verify.
+/// Router-shaped by default: the load call names a model id, and health is the
+/// same structured id-plus-status listing the adapter confirms against. The
+/// vLLM protocol drives the shared ordered wake sequence and verifies against
+/// `is_sleeping` instead.
 #[derive(Debug, Clone)]
 pub struct WakeSpec {
-    /// The load path, for example `/models/load`.
+    /// The load path, for example `/models/load`, for the router protocol.
     pub load_path: String,
-    /// The model id to load.
+    /// The model id to load, for the router protocol.
     pub model_id: String,
     /// The listing path that reports the model id with its status, for
-    /// example `/models`.
+    /// example `/models`, for the router protocol.
     pub health_path: String,
+    /// Which wake protocol to drive.
+    pub protocol: WakeProtocol,
 }
 
 /// The gateway's static configuration.
@@ -434,10 +447,136 @@ async fn perform_wake(addr: &str, spec: &Option<WakeSpec>) -> WakeHealth {
         std::future::pending::<()>().await;
         unreachable!("the timeout fires first");
     };
-    if let Err(reason) = post_load(addr, spec).await {
-        return WakeHealth::Unhealthy { reason };
+    match spec.protocol {
+        WakeProtocol::Router => {
+            if let Err(reason) = post_load(addr, spec).await {
+                return WakeHealth::Unhealthy { reason };
+            }
+            poll_loaded(addr, spec).await
+        }
+        WakeProtocol::Vllm => perform_vllm_wake(addr).await,
     }
-    poll_loaded(addr, spec).await
+}
+
+/// Drive the ordered vLLM level 2 wake: weights, reload, KV cache, then
+/// verify against `is_sleeping`. A failure at any step aborts with that step
+/// named rather than continuing a partial restore.
+async fn perform_vllm_wake(addr: &str) -> WakeHealth {
+    let steps = vllm::wake_sequence();
+    let total = steps.len() + 1;
+    for step in steps {
+        if let Err(detail) =
+            post_wake_step(addr, step.method.as_str(), &step.path, step.body.as_deref()).await
+        {
+            return WakeHealth::Unhealthy {
+                reason: format!(
+                    "wake step {} of {total} ({}) failed: {detail}",
+                    step.ordinal, step.label
+                ),
+            };
+        }
+    }
+    poll_awake(addr, total).await
+}
+
+/// Send one bounded plaintext HTTP POST for a wake step.
+async fn post_wake_step(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<(), String> {
+    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n");
+    if let Some(body) = body {
+        head.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
+    } else {
+        head.push_str("Content-Length: 0\r\n");
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    if let Some(body) = body {
+        head.push_str(body);
+    }
+    let mut backend = tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| format!("the backend at {addr} could not be reached"))?
+        .map_err(|_| format!("the backend at {addr} could not be reached"))?;
+    backend
+        .write_all(head.as_bytes())
+        .await
+        .map_err(|_| format!("the backend at {addr} closed the connection"))?;
+    backend
+        .flush()
+        .await
+        .map_err(|_| format!("the backend at {addr} closed the connection"))?;
+    let (response, _) = read_response_head(&mut backend)
+        .await
+        .map_err(|_| format!("the backend at {addr} answered nothing usable"))?;
+    if (200..300).contains(&response.status) {
+        Ok(())
+    } else {
+        Err(format!("the backend answered {}", response.status))
+    }
+}
+
+/// Poll `is_sleeping` until it reports false, bounded by the worker's wake
+/// timeout. Transport failures keep polling because a waking backend may not
+/// answer immediately; an explicit non-2xx or unreadable answer fails the
+/// verification step.
+async fn poll_awake(addr: &str, total: usize) -> WakeHealth {
+    loop {
+        tokio::time::sleep(WAKE_POLL_INTERVAL).await;
+        let Some((mut backend, response, buffered)) = get_response(addr, IS_SLEEPING_PATH).await
+        else {
+            continue;
+        };
+        if !(200..300).contains(&response.status) {
+            return WakeHealth::Unhealthy {
+                reason: format!(
+                    "wake step {total} of {total} (verify awake) failed: the backend answered {}",
+                    response.status
+                ),
+            };
+        }
+        let body = match read_body_exact(&mut backend, &response, buffered).await {
+            Ok(body) => body,
+            Err(_) => continue,
+        };
+        match sleeping_state(&body) {
+            Some(false) => return WakeHealth::Healthy,
+            Some(true) => continue,
+            None => {
+                return WakeHealth::Unhealthy {
+                    reason: format!(
+                        "wake step {total} of {total} (verify awake) failed: the is_sleeping response could not be read"
+                    ),
+                };
+            }
+        }
+    }
+}
+
+/// Read the structured `is_sleeping` boolean from a response body.
+fn sleeping_state(body: &[u8]) -> Option<bool> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    value.get("is_sleeping")?.as_bool()
+}
+
+/// Make one bounded GET and read its response head, keeping the stream and
+/// buffered bytes so its body can be read by its framing.
+async fn get_response(addr: &str, path: &str) -> Option<(TcpStream, ResponseHead, Vec<u8>)> {
+    let mut backend = tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .ok()?
+        .ok()?;
+    let head = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    if backend.write_all(head.as_bytes()).await.is_err() {
+        return None;
+    }
+    let (response, buffered) = read_response_head(&mut backend).await.ok()?;
+    Some((backend, response, buffered))
 }
 
 /// POST the load call: one attempt, reported honestly either way.
@@ -518,13 +657,20 @@ async fn poll_loaded(addr: &str, spec: &WakeSpec) -> WakeHealth {
     }
 }
 
-/// Ask a backend whether its wake model is serving, once.
+async fn observe_provider(addr: &str, spec: &WakeSpec) -> ProviderState {
+    match spec.protocol {
+        WakeProtocol::Router => observe_router_provider(addr, spec).await,
+        WakeProtocol::Vllm => observe_vllm_provider(addr).await,
+    }
+}
+
+/// Ask a router-shaped backend whether its wake model is serving, once.
 ///
 /// The same structured listing the wake verifies against: the exact model id
 /// carrying `loaded` means serving, any other reported status means asleep,
 /// and a provider that cannot be read means unknown. A substring match across
 /// entries is never enough.
-async fn observe_provider(addr: &str, spec: &WakeSpec) -> ProviderState {
+async fn observe_router_provider(addr: &str, spec: &WakeSpec) -> ProviderState {
     let mut backend = match tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(addr)).await {
         Ok(Ok(stream)) => stream,
         _ => return ProviderState::Unknown,
@@ -549,6 +695,24 @@ async fn observe_provider(addr: &str, spec: &WakeSpec) -> ProviderState {
         ModelStatus::Loaded => ProviderState::Serving,
         ModelStatus::Other => ProviderState::Sleeping,
         ModelStatus::Unparseable => ProviderState::Unknown,
+    }
+}
+
+/// Ask a vLLM backend whether it is serving or asleep through `is_sleeping`.
+async fn observe_vllm_provider(addr: &str) -> ProviderState {
+    let Some((mut backend, response, buffered)) = get_response(addr, IS_SLEEPING_PATH).await else {
+        return ProviderState::Unknown;
+    };
+    if !(200..300).contains(&response.status) {
+        return ProviderState::Unknown;
+    }
+    let Ok(body) = read_body_exact(&mut backend, &response, buffered).await else {
+        return ProviderState::Unknown;
+    };
+    match sleeping_state(&body) {
+        Some(false) => ProviderState::Serving,
+        Some(true) => ProviderState::Sleeping,
+        None => ProviderState::Unknown,
     }
 }
 
@@ -1533,7 +1697,7 @@ mod tests {
 mod wake_tests {
     use super::*;
     use crate::serving::lifecycle::{DrainOutcome, SleepDecision};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::io::AsyncWriteExt;
 
     const SCOPE: &str = "unit:llama.service";
@@ -1684,6 +1848,16 @@ mod wake_tests {
             load_path: "/models/load".to_string(),
             model_id: "qwen3-8b".to_string(),
             health_path: "/models".to_string(),
+            protocol: WakeProtocol::Router,
+        }
+    }
+
+    fn vllm_wake_spec() -> WakeSpec {
+        WakeSpec {
+            load_path: "/models/load".to_string(),
+            model_id: "SmolLM2-135M-Instruct".to_string(),
+            health_path: "/models".to_string(),
+            protocol: WakeProtocol::Vllm,
         }
     }
 
@@ -1857,6 +2031,225 @@ mod wake_tests {
             status_of(&refused).contains("502"),
             "an unwakeable backend is refused: {}",
             status_of(&refused)
+        );
+    }
+
+    #[derive(Default)]
+    struct VllmState {
+        requests: Mutex<Vec<(String, String, String)>>,
+        fail: Option<&'static str>,
+        polls_until_awake: AtomicUsize,
+        awake: AtomicBool,
+    }
+
+    fn vllm_state(fail: Option<&'static str>) -> Arc<VllmState> {
+        Arc::new(VllmState {
+            fail,
+            ..VllmState::default()
+        })
+    }
+
+    async fn start_vllm_backend(state: Arc<VllmState>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let addr = listener.local_addr().expect("an address").to_string();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let mut buffered = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let head = loop {
+                        let Ok(read) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        buffered.extend_from_slice(&chunk[..read]);
+                        match parse_head(&buffered) {
+                            Ok(head) => break head,
+                            Err(ParseError::Incomplete) => continue,
+                            Err(_) => return,
+                        }
+                    };
+                    let length = head.content_length.unwrap_or(0).min(1024 * 1024) as usize;
+                    while buffered.len() < head.body_offset + length {
+                        let Ok(read) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            break;
+                        }
+                        buffered.extend_from_slice(&chunk[..read]);
+                    }
+                    let body = String::from_utf8_lossy(
+                        &buffered[head.body_offset..head.body_offset + length],
+                    )
+                    .to_string();
+                    state.requests.lock().await.push((
+                        head.method.clone(),
+                        head.target.clone(),
+                        body,
+                    ));
+                    let (status, answer) = match (head.method.as_str(), head.target.as_str()) {
+                        ("POST", "/wake_up?tags=weights") => {
+                            if state.fail == Some("weights") {
+                                (500, "{}")
+                            } else {
+                                (200, "{}")
+                            }
+                        }
+                        ("POST", "/collective_rpc") => {
+                            if state.fail == Some("reload") {
+                                (500, "{}")
+                            } else {
+                                (200, "{}")
+                            }
+                        }
+                        ("POST", "/wake_up?tags=kv_cache") => {
+                            if state.fail == Some("cache") {
+                                (500, "{}")
+                            } else {
+                                state.awake.store(true, Ordering::Relaxed);
+                                (200, "{}")
+                            }
+                        }
+                        ("GET", "/is_sleeping") => match state.fail {
+                            Some("verify_status") => (500, "{}"),
+                            Some("verify_malformed") => (200, "not json"),
+                            _ => {
+                                let remaining = state.polls_until_awake.load(Ordering::Relaxed);
+                                if remaining > 0 {
+                                    state
+                                        .polls_until_awake
+                                        .store(remaining - 1, Ordering::Relaxed);
+                                    (200, r#"{"is_sleeping":true}"#)
+                                } else if state.awake.load(Ordering::Relaxed) {
+                                    (200, r#"{"is_sleeping":false}"#)
+                                } else {
+                                    (200, r#"{"is_sleeping":true}"#)
+                                }
+                            }
+                        },
+                        ("GET", "/v1/models") => (200, r#"{"ok":true}"#),
+                        _ => (404, "{}"),
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        reason_phrase(status),
+                        answer.len(),
+                        answer
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn vllm_wake_drives_the_ordered_sequence_then_verifies_awake() {
+        let state = vllm_state(None);
+        state.polls_until_awake.store(1, Ordering::Relaxed);
+        let addr = start_vllm_backend(Arc::clone(&state)).await;
+
+        let health = perform_wake(&addr, &Some(vllm_wake_spec())).await;
+        assert_eq!(health, WakeHealth::Healthy);
+
+        let requests = state.requests.lock().await;
+        let expected = [
+            ("POST", "/wake_up?tags=weights", ""),
+            ("POST", "/collective_rpc", r#"{"method":"reload_weights"}"#),
+            ("POST", "/wake_up?tags=kv_cache", ""),
+        ];
+        assert_eq!(requests.len(), 5, "{requests:?}");
+        for (index, (method, target, body)) in expected.iter().enumerate() {
+            assert_eq!(requests[index].0, *method);
+            assert_eq!(requests[index].1, *target);
+            assert_eq!(requests[index].2, *body);
+        }
+        assert!(
+            requests[3..]
+                .iter()
+                .all(|(method, target, _)| method == "GET" && target == "/is_sleeping"),
+            "verification waits until is_sleeping reports false: {requests:?}"
+        );
+    }
+
+    async fn step_failure(fail: &'static str, expected_step: &str, expected_requests: usize) {
+        let state = vllm_state(Some(fail));
+        let addr = start_vllm_backend(Arc::clone(&state)).await;
+        let health = perform_wake(&addr, &Some(vllm_wake_spec())).await;
+        match health {
+            WakeHealth::Unhealthy { reason } => {
+                assert!(
+                    reason.contains(expected_step),
+                    "the failed step is named: {reason}"
+                );
+                assert!(reason.contains("failed"), "{reason}");
+            }
+            WakeHealth::Healthy => panic!("{fail} must fail the wake"),
+        }
+        let requests = state.requests.lock().await;
+        assert_eq!(requests.len(), expected_requests, "{requests:?}");
+    }
+
+    #[tokio::test]
+    async fn vllm_wake_failures_abort_with_the_step_named() {
+        step_failure("weights", "step 1 of 4 (allocate weights)", 1).await;
+        step_failure("reload", "step 2 of 4 (reload weights)", 2).await;
+        step_failure("cache", "step 3 of 4 (allocate kv cache)", 3).await;
+        step_failure("verify_status", "step 4 of 4 (verify awake)", 4).await;
+        step_failure("verify_malformed", "step 4 of 4 (verify awake)", 4).await;
+    }
+
+    #[tokio::test]
+    async fn a_vllm_route_wakes_in_order_and_serves_on_retry() {
+        let state = vllm_state(None);
+        let addr = start_vllm_backend(Arc::clone(&state)).await;
+        let backend = asleep_with_policy(ServingPolicy::default());
+        let (gateway, _server) =
+            start_gateway_with(&addr, vec![backend], Some(vllm_wake_spec())).await;
+
+        let first = get(&gateway, "/v1/models").await;
+        assert!(status_of(&first).contains("503"), "{}", status_of(&first));
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let second = loop {
+            let response = get(&gateway, "/v1/models").await;
+            if status_of(&response).contains("200") {
+                break response;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the vLLM backend never woke: {}",
+                String::from_utf8_lossy(&response)
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert!(
+            String::from_utf8_lossy(&second).contains("\"ok\":true"),
+            "the retry is proxied to the woken backend"
+        );
+        let requests = state.requests.lock().await;
+        let paths: Vec<&str> = requests
+            .iter()
+            .map(|(_, target, _)| target.as_str())
+            .collect();
+        assert_eq!(
+            &paths[..4],
+            &[
+                "/wake_up?tags=weights",
+                "/collective_rpc",
+                "/wake_up?tags=kv_cache",
+                "/is_sleeping",
+            ],
+            "the gateway speaks the ordered vLLM wake: {requests:?}"
         );
     }
 }

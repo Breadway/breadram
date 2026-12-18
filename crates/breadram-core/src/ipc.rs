@@ -34,8 +34,8 @@ pub const PROTOCOL_MAJOR: u16 = 1;
 /// growth report paired with recorded relief. 5 adds the per workload priority
 /// and its source. 6 adds the per workload effective memory limit. 7 adds
 /// integrated GPU shared memory. 8 adds the background job queue requests and
-/// the jobs report. Nothing was removed or renumbered.
-pub const PROTOCOL_MINOR: u16 = 8;
+/// the jobs report. 9 adds the planned device memory delta.
+pub const PROTOCOL_MINOR: u16 = 9;
 
 /// The largest single message, in bytes. Oversized messages are rejected.
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
@@ -371,6 +371,9 @@ pub struct PlannedActionPayload {
     pub reason: String,
     /// The expected host memory change in bytes. Negative is relief.
     pub expected_host_ram_delta: i64,
+    /// The expected device memory change in bytes. Negative is relief.
+    #[serde(default)]
+    pub expected_device_ram_delta: i64,
     /// Whether proven idleness is required before it may run.
     pub requires_confirmed_idle: bool,
 }
@@ -712,6 +715,7 @@ impl PlannedActionPayload {
             kind: action.kind,
             reason: action.reason.clone(),
             expected_host_ram_delta: action.expected_host_ram_delta,
+            expected_device_ram_delta: action.expected_device_ram_delta,
             requires_confirmed_idle: action.requires_confirmed_idle,
         }
     }
@@ -1187,7 +1191,7 @@ mod tests {
         // 7, and the background job queue in 8. A client that speaks an older minor must still be able to read a report
         // from this build, and a report written before each addition must still
         // decode here, which is why those fields are defaulted rather than required.
-        assert_eq!(PROTOCOL_MINOR, 8);
+        assert_eq!(PROTOCOL_MINOR, 9);
         let older = r#"{
             "mode": "monitor",
             "version": "0.1.0",

@@ -285,6 +285,17 @@ pub enum GatewayTracking {
     Unknown,
 }
 
+/// Which wake sequence a gateway route drives when `wake_model` opts it in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayWakeProtocol {
+    /// Router-shaped load call and model listing verification.
+    #[default]
+    Router,
+    /// The ordered vLLM level 2 wake and `is_sleeping` verification.
+    Vllm,
+}
+
 /// One gateway route: a request-target prefix served by one backend.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayRoute {
@@ -310,6 +321,10 @@ pub struct GatewayRoute {
     /// The listing path the wake verifies against. Defaults to `/models`.
     #[serde(default)]
     pub wake_health_path: Option<String>,
+    /// Which wake protocol to drive when `wake_model` is set. Defaults to
+    /// the router-shaped wake so existing configurations keep their meaning.
+    #[serde(default)]
+    pub wake_protocol: GatewayWakeProtocol,
 }
 
 /// The optional local inference gateway.
@@ -1465,6 +1480,26 @@ budget_bytes = 2147483648
                 "rejected: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn a_gateway_wake_protocol_defaults_to_router_and_accepts_vllm() {
+        let base = "[gateway]\nenabled = true\nlisten = \"127.0.0.1:8090\"\n\
+                    [[gateway.routes]]\npath_prefix = \"/v1\"\n\
+                    workload_scope = \"unit:vllm.service\"\nbackend_addr = \"127.0.0.1:8080\"\n\
+                    wake_model = \"SmolLM2-135M-Instruct\"\n";
+        let config = Config::from_toml(base).expect("default router wake");
+        assert_eq!(
+            config.gateway.routes[0].wake_protocol,
+            GatewayWakeProtocol::Router,
+            "existing routes keep the router-shaped wake"
+        );
+        let vllm = Config::from_toml(&format!("{base}wake_protocol = \"vllm\"\n"))
+            .expect("vllm wake protocol");
+        assert_eq!(
+            vllm.gateway.routes[0].wake_protocol,
+            GatewayWakeProtocol::Vllm
+        );
     }
 
     #[test]

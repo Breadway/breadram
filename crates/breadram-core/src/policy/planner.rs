@@ -10,13 +10,15 @@
 //! the actions while keeping the explanation. That is why the channel only
 //! affects [`Plan::would_execute`] and never the reasoning.
 //!
-//! Four gates are applied to every proposed action before it can be planned:
+//! Five gates are applied to every proposed action before it can be planned:
 //!
 //! 1. It must be in the configured allowed set.
 //! 2. It must not be expected to raise host memory while the host is pressured.
-//! 3. If it needs confirmed idleness, the idle evidence must be present and have
+//! 3. During device pressure it must relieve device memory; host pressure keeps
+//!    its own refusal unchanged.
+//! 4. If it needs confirmed idleness, the idle evidence must be present and have
 //!    held long enough.
-//! 4. It must not be cooling down, rate limited, or already known to be
+//! 5. It must not be cooling down, rate limited, or already known to be
 //!    ineffective against this target.
 
 use crate::config::{
@@ -25,7 +27,7 @@ use crate::config::{
 use crate::inventory::{ControlLevel, Workload, WorkloadId};
 use crate::policy::activity::{ActivityEvidence, ActivitySource};
 use crate::policy::history::PolicyHistory;
-use crate::policy::state::PressureState;
+use crate::policy::state::{DevicePressure, PressureState};
 use crate::telemetry::MemorySnapshot;
 
 /// How long a workload must have been idle before its memory may be released.
@@ -64,6 +66,8 @@ pub struct PlannedAction {
     pub reason: String,
     /// The expected change in host memory in bytes. Negative means relief.
     pub expected_host_ram_delta: i64,
+    /// The expected change in device memory in bytes. Negative means relief.
+    pub expected_device_ram_delta: i64,
     /// Whether the action needs proven idleness before it may run.
     pub requires_confirmed_idle: bool,
     /// The parent cgroup's `memory.max`, when one is set.
@@ -99,8 +103,10 @@ impl Plan {
 /// The inputs to a planning pass.
 #[derive(Clone, Copy)]
 pub struct PlannerInput<'a> {
-    /// The current pressure state.
+    /// The current host pressure state.
     pub state: PressureState,
+    /// The current device memory pressure evidence.
+    pub device_pressure: DevicePressure,
     /// The observation the plan is made against.
     pub snapshot: &'a MemorySnapshot,
     /// Discovered workloads.
@@ -117,6 +123,7 @@ pub struct PlannerInput<'a> {
 pub fn plan(input: PlannerInput<'_>, channel: PlanChannel) -> Plan {
     let PlannerInput {
         state,
+        device_pressure,
         snapshot,
         workloads,
         config,
@@ -126,7 +133,7 @@ pub fn plan(input: PlannerInput<'_>, channel: PlanChannel) -> Plan {
     let now = snapshot.observed_at_ms;
     let mut explanation = Vec::new();
 
-    if !state.is_under_pressure() {
+    if !state.is_under_pressure() && !device_pressure.is_under_pressure() {
         explanation.push(format!("the host is {state}, no actions are planned"));
         return finish(state, channel, Vec::new(), explanation);
     }
@@ -177,9 +184,16 @@ pub fn plan(input: PlannerInput<'_>, channel: PlanChannel) -> Plan {
 
         let marker = explanation.len();
         for action in generate(workload, config, snapshot.meminfo.total, &mut explanation) {
-            if action.expected_host_ram_delta > 0 {
+            if state.is_under_pressure() && action.expected_host_ram_delta > 0 {
                 explanation.push(format!(
                     "{scope}: {:?} is expected to raise host memory during pressure, refused",
+                    action.kind
+                ));
+                continue;
+            }
+            if device_pressure.is_under_pressure() && action.expected_device_ram_delta >= 0 {
+                explanation.push(format!(
+                    "{scope}: {:?} does not relieve device pressure, skipped",
                     action.kind
                 ));
                 continue;
@@ -373,6 +387,7 @@ fn generate(
             reason: "the workload has been idle long enough to release its model memory"
                 .to_string(),
             expected_host_ram_delta: relief(bytes),
+            expected_device_ram_delta: 0,
             requires_confirmed_idle: true,
             ancestor_bytes: None,
         });
@@ -405,6 +420,7 @@ fn generate(
                             effective.bytes
                         ),
                         expected_host_ram_delta: relief(over),
+                        expected_device_ram_delta: 0,
                         requires_confirmed_idle: false,
                         ancestor_bytes: workload.ancestor_bytes,
                     });
@@ -438,6 +454,7 @@ fn generate(
             kind: ActionKind::ReduceJobConcurrency,
             reason: "it can continue at lower concurrency with less live memory".to_string(),
             expected_host_ram_delta: relief(bytes / 2),
+            expected_device_ram_delta: 0,
             requires_confirmed_idle: false,
             ancestor_bytes: None,
         });
@@ -449,6 +466,7 @@ fn generate(
             kind: ActionKind::QueueBackgroundJob,
             reason: "further background admission can wait".to_string(),
             expected_host_ram_delta: 0,
+            expected_device_ram_delta: 0,
             requires_confirmed_idle: false,
             ancestor_bytes: None,
         });
@@ -458,8 +476,10 @@ fn generate(
         actions.push(PlannedAction {
             target: workload.id.clone(),
             kind: ActionKind::SleepModel,
-            reason: "provider offload frees device memory by moving it into host RAM".to_string(),
+            reason: "provider offload frees device memory while moving its state into host RAM"
+                .to_string(),
             expected_host_ram_delta: cost(bytes),
+            expected_device_ram_delta: relief(bytes),
             requires_confirmed_idle: true,
             ancestor_bytes: None,
         });
@@ -594,10 +614,29 @@ mod tests {
         history: &PolicyHistory,
         activity: &dyn ActivitySource,
     ) -> Plan {
+        run_with_device(
+            state,
+            DevicePressure::Unknown,
+            workloads,
+            config,
+            history,
+            activity,
+        )
+    }
+
+    fn run_with_device(
+        state: PressureState,
+        device_pressure: DevicePressure,
+        workloads: &[Workload],
+        config: &Config,
+        history: &PolicyHistory,
+        activity: &dyn ActivitySource,
+    ) -> Plan {
         let snapshot = snapshot();
         plan(
             PlannerInput {
                 state,
+                device_pressure,
                 snapshot: &snapshot,
                 workloads,
                 config,
@@ -788,6 +827,82 @@ mod tests {
     }
 
     #[test]
+    fn sleep_is_device_relief_during_device_pressure() {
+        let plans = run_with_device(
+            PressureState::Healthy,
+            DevicePressure::Pressured,
+            &[workload("model", "unit:vllm.service", 20 * GIB)],
+            &config(&[ActionKind::SleepModel]),
+            &empty_history(),
+            &FixedActivity::idle("unit:vllm.service", 0),
+        );
+        assert_eq!(plans.actions.len(), 1, "{:?}", plans.explanation);
+        let action = &plans.actions[0];
+        assert_eq!(action.kind, ActionKind::SleepModel);
+        assert!(
+            action.expected_device_ram_delta < 0,
+            "device relief is negative: {}",
+            action.expected_device_ram_delta
+        );
+        assert!(
+            action.expected_host_ram_delta > 0,
+            "the host cost is still reported honestly: {}",
+            action.expected_host_ram_delta
+        );
+    }
+
+    #[test]
+    fn host_pressure_still_refuses_sleep_during_device_pressure() {
+        let plans = run_with_device(
+            PressureState::Critical,
+            DevicePressure::Pressured,
+            &[workload("model", "unit:vllm.service", 20 * GIB)],
+            &config(&[ActionKind::SleepModel]),
+            &empty_history(),
+            &FixedActivity::idle("unit:vllm.service", 0),
+        );
+        assert!(plans.is_empty());
+        assert!(plans
+            .explanation
+            .iter()
+            .any(|line| line.contains("raise host memory during pressure")));
+    }
+
+    #[test]
+    fn device_pressure_does_not_plan_actions_without_device_relief() {
+        let plans = run_with_device(
+            PressureState::Healthy,
+            DevicePressure::Pressured,
+            &[workload("model", "unit:ollama.service", 12 * GIB)],
+            &config(&[ActionKind::UnloadIdleModel]),
+            &empty_history(),
+            &FixedActivity::idle("unit:ollama.service", 0),
+        );
+        assert!(plans.is_empty());
+        assert!(plans
+            .explanation
+            .iter()
+            .any(|line| line.contains("does not relieve device pressure")));
+    }
+
+    #[test]
+    fn unknown_device_pressure_never_triggers_device_relief() {
+        let plans = run_with_device(
+            PressureState::Healthy,
+            DevicePressure::Unknown,
+            &[workload("model", "unit:vllm.service", 20 * GIB)],
+            &config(&[ActionKind::SleepModel]),
+            &empty_history(),
+            &FixedActivity::idle("unit:vllm.service", 0),
+        );
+        assert!(plans.is_empty());
+        assert_eq!(
+            plans.explanation,
+            vec!["the host is healthy, no actions are planned".to_string()]
+        );
+    }
+
+    #[test]
     fn cooldown_skips_a_recently_acted_target() {
         let workloads = vec![workload("build", "exe:build", 9 * GIB)];
         let config = Config {
@@ -959,6 +1074,7 @@ mod tests {
             plan(
                 PlannerInput {
                     state: PressureState::Critical,
+                    device_pressure: DevicePressure::Unknown,
                     snapshot: &snapshot,
                     workloads: &workloads,
                     config: &config,
