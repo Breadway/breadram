@@ -361,6 +361,7 @@ pub async fn run_with_config_path(
     });
 
     spawn_monitor(Arc::clone(&state), interval);
+    spawn_heartbeat_keeper(Arc::clone(&state));
 
     // A previous run's admission record is refused, never re-admitted: this
     // run cannot prove a recorded process is still its own.
@@ -629,6 +630,24 @@ async fn spawn_gateway(state: Arc<SharedState>) -> Result<(), DaemonError> {
     Ok(())
 }
 
+/// Tick breadbug from a fixed keeper loop independent of the monitor pass
+/// cadence. The monitor interval follows `timing.settle_ms` and can exceed the
+/// bread-utils heartbeat window; heartbeats must keep flowing while the loop is
+/// healthy even when a pass is slow or settled over a long window.
+fn spawn_heartbeat_keeper(state: Arc<SharedState>) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if state.cancel.is_cancelled() {
+                break;
+            }
+            crate::breadbug::tick();
+        }
+    });
+}
+
 fn spawn_monitor(state: Arc<SharedState>, interval: Duration) {
     tokio::spawn(async move {
         // The optional bread bridge. It publishes pressure and honors commands
@@ -708,7 +727,6 @@ fn spawn_monitor(state: Arc<SharedState>, interval: Duration) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            crate::breadbug::tick();
             let current = state.config_version.load(Ordering::Relaxed);
             let config = state.config.read().await.clone();
             if state.config_version.load(Ordering::Relaxed) != current {
