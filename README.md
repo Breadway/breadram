@@ -11,21 +11,28 @@ letting the out of memory killer pick a victim at random.
 The first release is the standalone core: a daemon and a CLI that monitor host
 and cgroup memory pressure, identify large workloads, decide when the machine
 is under pressure, and apply authorized, reversible controls. It runs headless
-with nothing else installed. Automatic per workload relief, model server
-adapters, job admission, and desktop integration follow in later milestones
-(see `docs/ISSUE-MAP.md`).
+with nothing else installed. Automatic per-workload relief, model server
+adapters (Ollama, llama.cpp, vLLM, hooks), pressure-aware background jobs, and
+the optional desktop surfaces (breadbar pressure, the bos-settings memory
+panel) have landed; see `docs/OPERATOR.md` for the operator view and
+`docs/ISSUE-MAP.md` for the card map.
 
 By default it runs in `monitor` mode: it observes, explains, and records, and
 does not change system state. `automatic` mode is opt in.
 
 ## Current state
 
-The M1 foundation is implemented: telemetry, workload inventory, validated
-configuration, and the daemon with its versioned local IPC. The daemon monitors
-memory and workloads and serves a status snapshot over an owner only Unix
-socket; the CLI reads it. Pressure policy, controls, model adapters, job
-admission, and desktop integration are still to come, so the daemon currently
-observes and reports rather than acting.
+M1 through M4 are implemented: telemetry, workload inventory, validated
+configuration, the daemon with its versioned local IPC, pressure policy,
+host controls through systemd, journalled reversible actions with restart
+restore, serving coordination for model servers, managed workload scopes
+with priorities and bounded budgets, pressure-aware jobs, swap and OOM
+diagnostics (reported, never managed), trends, and the optional breadbar
+and bos-settings surfaces. In `monitor` mode the daemon observes and
+explains; in `automatic` mode it applies the permitted plan. Not yet
+verified: inclusion in a default BOS install and a clean BOS test install,
+which are BOS-side decisions behind the BOS confirmation gate (RAM-33).
+Recorded provider evidence and its limits are in `docs/COMPATIBILITY.md`.
 
 ## Compatibility limits
 
@@ -88,6 +95,8 @@ packaging/             user service, example config, installer
 - `docs/ADAPTER-CONTRACT.md`: the optional workload adapter interface.
 - `docs/HOOKS.md`: the cooperative hook protocol for runtimes without an adapter.
 - `docs/INSTALL.md`: installing the user service, with hardening and recovery notes.
+- `docs/OPERATOR.md`: first-run configuration, capabilities, providers, idle and wake, jobs, privileges, troubleshooting, rollback, and migration.
+- `docs/COMPATIBILITY.md`: the provider compatibility matrix with tested versions and hardware.
 - `docs/LLAMACPP.md`: the llama.cpp server and router adapter, router unload administration, and the real-server verification.
 - `docs/SERVING-COORDINATION.md`: request leases and the drain, sleep, and wake lifecycle.
 - `CONTRIBUTING.md`: branch model and checks.
