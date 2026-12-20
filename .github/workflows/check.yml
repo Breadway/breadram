@@ -4,6 +4,8 @@ name: CPU checks
 # ci/check.sh verification (fmt, clippy, build, test, all --locked),
 # on ubuntu-latest with the same Rust toolchain as the hestia host.
 on:
+  pull_request:
+    branches: ['main']
   push:
     branches: ['main', 'feature/**', 'fix/**']
   workflow_dispatch:
