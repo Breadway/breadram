@@ -13,6 +13,22 @@ fixed rather than implied:
    build promotes a workload to protected.
 4. Otherwise the standalone normal default. A missing hint is never read as idle.
 
+Knead, when it is running, adds what it knows about windows (`breadramd/src/knead.rs`):
+
+- The workload Knead itself runs in is protected, above any rule.
+- The workload whose window is being used counts as a live hint, held for a while
+  after the window is left.
+- A workload with windows that can all not be seen is background, unless a rule
+  says otherwise, so it yields first.
+- A visible window changes nothing.
+
+breadramd subscribes to Knead's socket and is told of changes, so nothing is
+polled. Without Knead, or when it leaves, priorities are as above.
+
+A protected `exe:` name also protects the workload whose processes include that
+program. A compositor started by a login shares `session-N.scope` with the rest
+of the session, so its own name is never a workload.
+
 The planner and the status path both use `explain_priority`. The daemon folds
 each pass's provider activity into a per-scope `HintState` (a `HintDebouncer` per
 scope) and reasons about the debounced view through `DebouncedActivity`, so
@@ -30,9 +46,8 @@ missing activity data that leaves the normal default. Worker groups are collapse
 to one workload in the inventory (`groups_a_service_and_its_workers_into_one_workload`),
 so a worker group carries one priority.
 
-Bounded protection budgets beyond the per scope budget and desktop hint plumbing
-(the compositor or bread activity that would supply a real interaction hint) are
-separate cards; this one resolves and explains the priority.
+Bounded protection budgets beyond the per scope budget are a separate card; this
+one resolves and explains the priority.
 
 ## Effective budgets (RAM-22)
 

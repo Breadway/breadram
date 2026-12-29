@@ -25,7 +25,7 @@ use crate::config::{
     priority_with_source, resolve_priority, select_rule, ActionKind, Config, Priority,
 };
 use crate::inventory::{ControlLevel, Workload, WorkloadId};
-use crate::policy::activity::{ActivityEvidence, ActivitySource};
+use crate::policy::activity::{ActivityEvidence, ActivitySource, DesktopRole};
 use crate::policy::history::PolicyHistory;
 use crate::policy::state::{DevicePressure, PressureState};
 use crate::telemetry::MemorySnapshot;
@@ -309,12 +309,22 @@ pub fn explain_priority(
     activity: &dyn ActivitySource,
     serves_protected: bool,
 ) -> (Priority, String) {
-    priority_with_source(
-        &config.rules,
-        workload,
-        active_hint(activity, workload),
-        serves_protected,
-    )
+    let role = activity.role(workload);
+    let hint = match role {
+        DesktopRole::InUse => Some("its window is being used"),
+        _ => active_hint(activity, workload),
+    };
+    let (priority, source) = priority_with_source(&config.rules, workload, hint, serves_protected);
+    let ruled = select_rule(&config.rules, workload).is_some();
+    match role {
+        // Even a rule must not take memory from what draws everything else.
+        DesktopRole::Desktop => (Priority::Protected, "the desktop runs in it".into()),
+        DesktopRole::Hidden if !ruled && priority == Priority::Normal => (
+            Priority::Background,
+            "none of its windows can be seen".into(),
+        ),
+        _ => (priority, source),
+    }
 }
 
 /// Whether a workload serves a protected workload, inferred from cgroup nesting.
@@ -339,13 +349,23 @@ pub fn serves_protected(config: &Config, workload: &Workload, workloads: &[Workl
     })
 }
 
+/// Whether `scope` names a program that runs in this workload.
+///
+/// A program started by a login shares one scope with everything else in the
+/// session, so protecting it means protecting that scope.
+fn holds_program(workload: &Workload, scope: &str) -> bool {
+    scope
+        .strip_prefix("exe:")
+        .is_some_and(|name| workload.programs.iter().any(|program| program == name))
+}
+
 /// Whether a workload is shielded from automatic action entirely.
 pub fn is_action_protected(config: &Config, workload: &Workload) -> bool {
     config
         .protection
         .protected
         .iter()
-        .any(|scope| scope == &workload.id.scope)
+        .any(|scope| scope == &workload.id.scope || holds_program(workload, scope))
         || resolve_priority(&config.rules, workload) == Priority::Protected
 }
 
@@ -591,6 +611,7 @@ mod tests {
             control: ControlLevel::Eligible,
             limit_bytes: None,
             ancestor_bytes: None,
+            programs: Vec::new(),
         }
     }
 
@@ -1267,5 +1288,73 @@ mod tests {
             .actions
             .iter()
             .all(|action| action.target != parent.id));
+    }
+
+    /// A desktop that gives every workload the role named after it.
+    struct Roles(HashMap<String, DesktopRole>);
+
+    impl ActivitySource for Roles {
+        fn evidence(&self, _: &WorkloadId) -> ActivityEvidence {
+            ActivityEvidence::Unknown
+        }
+        fn role(&self, workload: &Workload) -> DesktopRole {
+            self.0.get(&workload.id.scope).copied().unwrap_or_default()
+        }
+    }
+
+    fn scoped(scope: &str, programs: &[&str]) -> Workload {
+        Workload {
+            id: WorkloadId {
+                scope: scope.to_string(),
+                generation: 1,
+            },
+            name: scope.to_string(),
+            pids: vec![1],
+            accounting: MemoryAccounting::Cgroup {
+                current_bytes: Some(1 << 30),
+            },
+            control: ControlLevel::Eligible,
+            limit_bytes: None,
+            ancestor_bytes: None,
+            programs: programs.iter().map(|p| p.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_protected_program_protects_the_session_it_runs_in() {
+        let mut config = Config::default();
+        config.protection.protected = vec!["exe:knead".to_string()];
+        let session = scoped("unit:session-4.scope", &["kitty", "knead"]);
+        assert!(is_action_protected(&config, &session));
+        assert!(!is_action_protected(
+            &config,
+            &scoped("unit:app.scope", &["kneading"])
+        ));
+    }
+
+    #[test]
+    fn the_desktop_decides_who_yields_first() {
+        let config = Config::default();
+        let roles = Roles(HashMap::from([
+            ("unit:desk.scope".to_string(), DesktopRole::Desktop),
+            ("unit:used.scope".to_string(), DesktopRole::InUse),
+            ("unit:seen.scope".to_string(), DesktopRole::Visible),
+            ("unit:away.scope".to_string(), DesktopRole::Hidden),
+        ]));
+        let priority =
+            |scope: &str| explain_priority(&config, &scoped(scope, &[]), &roles, false).0;
+        assert_eq!(priority("unit:desk.scope"), Priority::Protected);
+        assert_eq!(priority("unit:used.scope"), Priority::Protected);
+        assert_eq!(priority("unit:seen.scope"), Priority::Normal);
+        assert_eq!(priority("unit:away.scope"), Priority::Background);
+        assert_eq!(priority("unit:other.service"), Priority::Normal);
+
+        let all = [
+            scoped("unit:seen.scope", &[]),
+            scoped("unit:used.scope", &[]),
+            scoped("unit:away.scope", &[]),
+        ];
+        let order = ordered_candidates(&all, &config, &roles);
+        assert_eq!(order[0].id.scope, "unit:away.scope");
     }
 }

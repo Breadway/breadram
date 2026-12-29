@@ -5,7 +5,7 @@
 //! never treated as idle, and an idle reading only counts once it has held for a
 //! minimum time, so a momentary gap in activity is not enough either.
 
-use crate::inventory::WorkloadId;
+use crate::inventory::{Workload, WorkloadId};
 
 /// What is known about whether a workload is currently doing work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -36,12 +36,36 @@ impl ActivityEvidence {
     }
 }
 
+/// What a workload is to the person at the desktop.
+///
+/// Only a compositor can say. Without one everything is [`DesktopRole::Unknown`],
+/// which changes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum DesktopRole {
+    /// Nothing is known.
+    #[default]
+    Unknown,
+    /// It has windows, and none of them can be seen.
+    Hidden,
+    /// One of its windows can be seen.
+    Visible,
+    /// One of its windows is being used.
+    InUse,
+    /// The desktop itself runs in it.
+    Desktop,
+}
+
 /// A source of activity evidence.
 ///
 /// Inference coordination and provider adapters implement this in later cards.
 pub trait ActivitySource {
     /// The evidence for a workload.
     fn evidence(&self, workload: &WorkloadId) -> ActivityEvidence;
+
+    /// What the desktop says about it.
+    fn role(&self, _workload: &Workload) -> DesktopRole {
+        DesktopRole::Unknown
+    }
 }
 
 /// A source that knows nothing, which is the correct default.
@@ -63,12 +87,23 @@ impl ActivitySource for UnknownActivity {
 pub struct DebouncedActivity<'a> {
     inner: &'a dyn ActivitySource,
     hints: &'a crate::config::HintState,
+    desktop: Option<&'a dyn Fn(&Workload) -> DesktopRole>,
 }
 
 impl<'a> DebouncedActivity<'a> {
     /// Wrap a raw source with the host's debounced hints.
     pub fn new(inner: &'a dyn ActivitySource, hints: &'a crate::config::HintState) -> Self {
-        Self { inner, hints }
+        Self {
+            inner,
+            hints,
+            desktop: None,
+        }
+    }
+
+    /// Ask the desktop too.
+    pub fn with_desktop(mut self, role: &'a dyn Fn(&Workload) -> DesktopRole) -> Self {
+        self.desktop = Some(role);
+        self
     }
 }
 
@@ -79,6 +114,11 @@ impl ActivitySource for DebouncedActivity<'_> {
         } else {
             self.inner.evidence(workload)
         }
+    }
+
+    fn role(&self, workload: &Workload) -> DesktopRole {
+        self.desktop
+            .map_or_else(|| self.inner.role(workload), |role| role(workload))
     }
 }
 

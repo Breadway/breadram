@@ -1143,6 +1143,7 @@ mod tests {
             control: ControlLevel::Eligible,
             limit_bytes: None,
             ancestor_bytes: None,
+            programs: Vec::new(),
         }
     }
 
@@ -1587,6 +1588,7 @@ mod tests {
             control: ControlLevel::Eligible,
             limit_bytes: None,
             ancestor_bytes: None,
+            programs: Vec::new(),
         }
     }
 
@@ -1893,6 +1895,7 @@ mod tests {
             control: ControlLevel::Eligible,
             limit_bytes: None,
             ancestor_bytes: None,
+            programs: Vec::new(),
         }];
         let sleep_request = ActionRequest::new(
             workloads[0].id.clone(),
@@ -1992,6 +1995,7 @@ mod tests {
             control: ControlLevel::Eligible,
             limit_bytes: None,
             ancestor_bytes: None,
+            programs: Vec::new(),
         }
     }
 

@@ -59,6 +59,8 @@ impl Profile {
                     ActionKind::UnloadIdleModel,
                 ];
                 config.protection.protected = vec![
+                    "exe:knead".to_string(),
+                    "exe:bread-shell".to_string(),
                     "exe:Hyprland".to_string(),
                     "unit:systemd-logind.service".to_string(),
                 ];
