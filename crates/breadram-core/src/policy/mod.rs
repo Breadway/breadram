@@ -22,7 +22,9 @@ pub mod history;
 pub mod planner;
 pub mod state;
 
-pub use activity::{ActivityEvidence, ActivitySource, DebouncedActivity, UnknownActivity};
+pub use activity::{
+    ActivityEvidence, ActivitySource, DebouncedActivity, DesktopRole, UnknownActivity,
+};
 pub use budget::{
     effective_budget, BudgetInputs, BudgetRefusal, EffectiveBudget, StallWatch,
     DESKTOP_RESERVE_BYTES, STALL_OBSERVATION_MS, STALL_RISE_BASIS_POINTS,

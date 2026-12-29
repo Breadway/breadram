@@ -324,10 +324,11 @@ mod tests {
             JobTargets::for_running(["nightly".to_string()]),
         );
         write_directive(&dir, "nightly", WorkerDirective::Reduce { workers: 1 }).unwrap();
-        let before = unix_ms();
         let change = executor
             .apply(&request(&scope))
             .expect("the floor escalates");
+        // The pause counts from a moment before this one.
+        let after = unix_ms();
         let note = change.note.expect("an escalation is reported");
         assert!(
             note.contains("already at one worker, pausing until"),
@@ -340,7 +341,7 @@ mod tests {
             }) => {
                 assert_eq!(workers, 1);
                 assert!(
-                    resume_unix_ms <= before + 30_000,
+                    resume_unix_ms <= after + 30_000,
                     "a pause never exceeds the cap"
                 );
             }

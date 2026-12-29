@@ -34,6 +34,7 @@ fn workload(scope: &str, generation: u64, name: &str) -> Workload {
         control: ControlLevel::Eligible,
         limit_bytes: None,
         ancestor_bytes: None,
+        programs: Vec::new(),
     }
 }
 

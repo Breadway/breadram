@@ -40,8 +40,8 @@ use breadram_core::jobs::{
 };
 use breadram_core::policy::{
     explain_priority, plan as plan_actions, serves_protected, ActionOutcome, ActionRecord,
-    ActivityEvidence, ActivitySource, DebouncedActivity, DevicePressure, Plan, PlanChannel,
-    PlannerInput, PolicyHistory, PressureState, StallWatch, StateMachine, MIN_IDLE_MS,
+    ActivityEvidence, ActivitySource, DebouncedActivity, DesktopRole, DevicePressure, Plan,
+    PlanChannel, PlannerInput, PolicyHistory, PressureState, StallWatch, StateMachine, MIN_IDLE_MS,
 };
 use breadram_core::serving::{
     GatewayServer, Route as GatewayRoute, ServerConfig as GatewayConfig, TrackingCompleteness,
@@ -152,6 +152,8 @@ pub(crate) struct SharedState {
     /// task, read by the monitor, so a request in flight is active evidence
     /// the planner can see and will not unload from under.
     gateway_active: RwLock<Vec<String>>,
+    /// What Knead says about its windows, when it is running.
+    knead: crate::knead::View,
     /// Scopes the monitor confirmed an idle unload for. Written by the monitor,
     /// read by the gateway task, which marks the backend asleep so the next
     /// request wakes it instead of being forwarded into a miss.
@@ -327,6 +329,7 @@ pub async fn run_with_config_path(
                 Observation {
                     probes: &ProviderProbes::default(),
                     gateway_active: &[],
+                    desktop: &crate::knead::Desktop::default(),
                 },
             )
         })
@@ -352,6 +355,7 @@ pub async fn run_with_config_path(
         job_running: Mutex::new(HashMap::new()),
         job_finished: Mutex::new(VecDeque::new()),
         gateway_active: RwLock::new(Vec::new()),
+        knead: crate::knead::listen(runtime_dir()),
         gateway_unloaded: Mutex::new(Vec::new()),
         execution_notes: RwLock::new(Vec::new()),
         state_path: default_state_path(),
@@ -654,6 +658,11 @@ fn spawn_heartbeat_keeper(state: Arc<SharedState>) {
     });
 }
 
+/// Where the desktop keeps its sockets.
+fn runtime_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR").map_or_else(|| PathBuf::from("/nonexistent"), PathBuf::from)
+}
+
 fn spawn_monitor(state: Arc<SharedState>, interval: Duration) {
     tokio::spawn(async move {
         // The optional bread bridge. It publishes pressure and honors commands
@@ -761,6 +770,7 @@ fn spawn_monitor(state: Arc<SharedState>, interval: Duration) {
             // A snapshot of the gateway's leases, so a request in flight counts
             // as active for this pass.
             let gateway_active = state.gateway_active.read().await.clone();
+            let desktop = crate::knead::now(&state.knead);
             // The supervised jobs running on this pass, so a reduce action can
             // reach their directive files, and the directory those files live
             // in, when the daemon has a state directory at all.
@@ -785,6 +795,7 @@ fn spawn_monitor(state: Arc<SharedState>, interval: Duration) {
                     Observation {
                         probes: &probes,
                         gateway_active: &gateway_active,
+                        desktop: &desktop,
                     },
                 );
                 let (next, pass) = run_execution(
@@ -1492,6 +1503,8 @@ struct Observation<'a> {
     probes: &'a ProviderProbes,
     /// Scopes the gateway holds a lease for, so a request in flight is active.
     gateway_active: &'a [String],
+    /// What Knead says about its windows.
+    desktop: &'a crate::knead::Desktop,
 }
 
 fn observe(
@@ -1543,10 +1556,13 @@ fn observe(
             || matches!(
                 raw_activity.evidence(&workload.id),
                 ActivityEvidence::Active
-            );
+            )
+            // Held for a while after leaving a window, like any other hint.
+            || observation.desktop.role(workload) == DesktopRole::InUse;
         hints.update(&workload.id.scope, active, now_ms, MIN_IDLE_MS);
     }
-    let activity = DebouncedActivity::new(&raw_activity, hints);
+    let role = |workload: &Workload| observation.desktop.role(workload);
+    let activity = DebouncedActivity::new(&raw_activity, hints).with_desktop(&role);
     let priorities: Vec<WorkloadPriority> = inventory
         .workloads
         .iter()
@@ -3192,6 +3208,7 @@ async fn apply_config_change(
                 Observation {
                     probes: &ProviderProbes::default(),
                     gateway_active: &[],
+                    desktop: &crate::knead::Desktop::default(),
                 },
             )
         })
@@ -3399,6 +3416,7 @@ mod tests {
             job_running: Mutex::new(HashMap::new()),
             job_finished: Mutex::new(VecDeque::new()),
             gateway_active: RwLock::new(Vec::new()),
+            knead: crate::knead::View::default(),
             gateway_unloaded: Mutex::new(Vec::new()),
             execution_notes: RwLock::new(Vec::new()),
             state_path: Some(state_path),
@@ -3524,6 +3542,7 @@ mod tests {
             control: ControlLevel::Eligible,
             limit_bytes: None,
             ancestor_bytes: None,
+            programs: Vec::new(),
         }
     }
 

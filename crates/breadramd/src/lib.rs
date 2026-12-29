@@ -6,3 +6,4 @@
 pub mod bread;
 pub mod breadbug;
 pub mod daemon;
+pub mod knead;

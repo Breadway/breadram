@@ -105,6 +105,8 @@ pub struct Workload {
     /// clamping a budget against it would clamp the budget against itself. It
     /// is `None` when every ancestor is unlimited (`max`) or unreadable.
     pub ancestor_bytes: Option<u64>,
+    /// The executables running in it, sorted. A login session holds many.
+    pub programs: Vec<String>,
 }
 
 /// The result of one inventory pass.
@@ -122,6 +124,7 @@ struct Group {
     cgroup: Option<String>,
     identity_known: bool,
     pids: Vec<u32>,
+    programs: std::collections::BTreeSet<String>,
     generation: u64,
     rss_bytes: u64,
     processes: usize,
@@ -192,6 +195,7 @@ pub fn collect_inventory(fs: &dyn FileSource) -> Inventory {
             .map_or_else(Default::default, |text| parse_proc_status(&text));
 
         let group_cgroup = cgroup.clone();
+        let program = exe.clone();
         let (scope, name, identity_known) = if let Some(path) = container {
             (
                 format!("cgroup:{path}"),
@@ -215,12 +219,14 @@ pub fn collect_inventory(fs: &dyn FileSource) -> Inventory {
             cgroup: group_cgroup,
             identity_known,
             pids: Vec::new(),
+            programs: std::collections::BTreeSet::new(),
             generation: u64::MAX,
             rss_bytes: 0,
             processes: 0,
         });
         group.identity_known |= identity_known;
         group.pids.push(stat.pid);
+        group.programs.extend(program);
         group.generation = group.generation.min(stat.starttime);
         group.rss_bytes = group
             .rss_bytes
@@ -276,6 +282,7 @@ pub fn collect_inventory(fs: &dyn FileSource) -> Inventory {
                 control,
                 limit_bytes,
                 ancestor_bytes,
+                programs: group.programs.into_iter().collect(),
             }
         })
         .collect();
