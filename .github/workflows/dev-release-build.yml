@@ -43,6 +43,16 @@ jobs:
       - name: test
         run: cd src && bash ci/build.sh cargo test --release --workspace
 
+      - name: keep debug symbols
+        run: |
+          mkdir -p symbols
+          cp src/target/release/breadramd src/target/release/breadram symbols/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: breadram-dev-symbols
+          path: symbols/
+
       - name: stage artifacts
         run: |
           set -euo pipefail
