@@ -38,6 +38,9 @@ jobs:
       - name: test
         run: bash ci/build.sh cargo test --release --locked --workspace
 
+      - name: generate third-party notices
+        run: bash ci/build.sh cargo about generate --locked --config about.toml --output-file THIRD_PARTY_NOTICES.txt about.hbs
+
       - name: stage artifacts
         run: |
           set -euo pipefail
@@ -54,6 +57,7 @@ jobs:
           cp "packaging/breadram.toml.example" dist/
           cp "LICENSE" dist/
           cp "bakery.toml" dist/
+          cp "THIRD_PARTY_NOTICES.txt" dist/
 
       - uses: actions/upload-artifact@v4
         with:
